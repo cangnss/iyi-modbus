@@ -1,0 +1,304 @@
+# The client against the simulator, over real sockets on loopback. Both are
+# this package's, so agreement here is not proof: interop/ asks pymodbus.
+module test/client_test
+
+import std/int
+import std/socket::{IyiSocket}
+import std/time::{Time}
+import client::{ModbusClient}
+import protocol::{ErrorKind, ModbusError}
+import simulator::{Fault, ModbusSimulator}
+
+# Runs the block with a client of a fresh simulator, and stops both.
+def with_device(allow_writes : Bool = false, &block : ModbusClient, ModbusSimulator -> _) : Nil
+  device = ModbusSimulator.new
+  client = ModbusClient.new("127.0.0.1", device.port, timeout_ms: 200, allow_writes: allow_writes)
+  group do |g|
+    g.spawn(unit: :same) do
+      device.serve
+      0
+    end
+    block.call(client, device)
+    client.close
+    device.close
+    0
+  end
+end
+
+test "reads all four tables" do
+  with_device do |client, device|
+    device.holding_registers[10] = 235_u16
+    device.holding_registers[11] = 65535_u16
+    device.input_registers[1] = 512_u16
+    device.coils[3] = true
+    device.discrete_inputs[8] = true
+    assert_eq [235_u16, 65535_u16], client.read_holding_registers(10, 2).or_panic
+    assert_eq [512_u16], client.read_input_registers(1, 1).or_panic
+    assert_eq [false, true, false], client.read_coils(2, 3).or_panic
+    assert_eq [false, true], client.read_discrete_inputs(7, 2).or_panic
+  end
+end
+
+test "reads the largest answers" do
+  with_device do |client, device|
+    device.holding_registers[124] = 7_u16
+    assert_eq 7_u16, client.read_holding_registers(0, 125).or_panic[124]
+    assert_eq 1000, client.read_coils(0, 1000).or_panic.size
+  end
+end
+
+test "writes when it was allowed to" do
+  with_device(true) do |client, device|
+    client.write_register(5, 42_u16).or_panic
+    client.write_registers(6, [1_u16, 2_u16]).or_panic
+    client.write_coil(0, true).or_panic
+    client.write_coils(1, [false, true, true]).or_panic
+    assert_eq [42_u16, 1_u16, 2_u16], client.read_holding_registers(5, 3).or_panic
+    assert_eq [true, false, true, true], client.read_coils(0, 4).or_panic
+    client.write_coil(0, false).or_panic
+    assert_eq false, device.coils[0]
+  end
+end
+
+test "sends no write unless it was allowed to" do
+  with_device do |client, device|
+    error = assert_error(ModbusError) { client.write_register(5, 42_u16) }
+    assert_eq ErrorKind::WritesDisabled, error.kind
+    assert_eq 0, device.requests
+    assert_eq 0_u16, device.holding_registers[5]
+  end
+end
+
+test "answers the device's refusal and keeps the connection" do
+  with_device do |client, device|
+    error = assert_error(ModbusError) { client.read_holding_registers(999, 2) }
+    assert_eq 2, error.exception_code
+    assert client.connected?, "still connected"
+  end
+end
+
+test "puts together an answer that comes a byte at a time" do
+  with_device do |client, device|
+    device.fault = Fault::Fragment
+    device.holding_registers[0] = 99_u16
+    assert_eq [99_u16], client.read_holding_registers(0, 1).or_panic
+  end
+end
+
+# Each fault: the error it makes, and that the same client works after it.
+{ {Fault::Silent, ErrorKind::Timeout},
+ {Fault::Disconnect, ErrorKind::Connection},
+ {Fault::Truncate, ErrorKind::Connection},
+ {Fault::WrongTransaction, ErrorKind::Protocol},
+ {Fault::WrongUnit, ErrorKind::Protocol},
+ {Fault::Garbage, ErrorKind::Protocol},
+ {Fault::Oversized, ErrorKind::Protocol},
+ {Fault::Busy, ErrorKind::Device},
+}.to_a.each do |fault, kind|
+  test "recovers from #{fault}" do
+    with_device do |client, device|
+      device.holding_registers[0] = 7_u16
+      device.fault = fault
+      error = assert_error(ModbusError) { client.read_holding_registers(0, 1) }
+      assert_eq kind, error.kind
+      device.fault = Fault::None
+      assert_eq [7_u16], client.read_holding_registers(0, 1).or_panic
+    end
+  end
+end
+
+test "never takes a late answer for the next one" do
+  with_device do |client, device|
+    device.holding_registers[0] = 1_u16
+    device.holding_registers[1] = 2_u16
+    device.delay_ms = 260
+    error = assert_error(ModbusError) { client.read_holding_registers(0, 1) }
+    assert_eq ErrorKind::Timeout, error.kind
+    device.delay_ms = 0
+    sleep(100)
+    assert_eq [2_u16], client.read_holding_registers(1, 1).or_panic
+  end
+end
+
+test "bounds the whole request, not each byte of it" do
+  with_device do |client, device|
+    # 259 bytes, at least 1 ms apart, each well inside the timeout.
+    device.fault = Fault::Fragment
+    slow = ModbusClient.new("127.0.0.1", device.port, timeout_ms: 60)
+    started = Time.monotonic
+    error = assert_error(ModbusError) { slow.read_holding_registers(0, 125) }
+    assert_eq ErrorKind::Timeout, error.kind
+    assert (Time.monotonic - started).total_milliseconds < 150.0, "took too long"
+  end
+end
+
+test "answers an error when nothing listens" do
+  device = ModbusSimulator.new
+  port = device.port
+  device.close
+  error = assert_error(ModbusError) { ModbusClient.new("127.0.0.1", port).read_coils(0, 1) }
+  assert_eq ErrorKind::Connection, error.kind
+end
+
+test "never sends a write twice" do
+  with_device(true) do |client, device|
+    # The device carries the write out, but its answer is lost.
+    device.fault = Fault::Disconnect
+    error = assert_error(ModbusError) { client.write_register(5, 42_u16) }
+    assert_eq ErrorKind::Connection, error.kind
+    assert_eq 1, device.requests
+    assert_eq 42_u16, device.holding_registers[5]
+  end
+end
+
+test "sends nothing for a request that cannot be valid" do
+  with_device(true) do |client, device|
+    assert_eq ErrorKind::InvalidRequest, assert_error(ModbusError) { client.read_holding_registers(0, 126) }.kind
+    assert_eq ErrorKind::InvalidRequest, assert_error(ModbusError) { client.read_coils(-1, 1) }.kind
+    assert_eq ErrorKind::InvalidRequest, assert_error(ModbusError) { client.write_registers(0, [] of UInt16) }.kind
+    assert_eq 0, device.requests
+  end
+end
+
+test "serves ten clients at once, each its own answers" do
+  device = ModbusSimulator.new
+  10.times { |i| device.holding_registers[i] = (i * 100).to_u16 }
+  group do |g|
+    g.spawn(unit: :same) do
+      device.serve
+      0
+    end
+    group do |clients|
+      10.times do |i|
+        clients.spawn(unit: :same) do
+          client = ModbusClient.new("127.0.0.1", device.port)
+          50.times { assert_eq [(i * 100).to_u16], client.read_holding_registers(i, 1).or_panic }
+          client.close
+          0
+        end
+      end
+      0
+    end
+    assert_eq 500, device.requests
+    device.close
+    0
+  end
+end
+
+test "one silent client does not hold up another" do
+  with_device do |client, device|
+    silent = IyiSocket.connect("127.0.0.1", device.port).or_panic
+    silent.write("\0\u{1}\0").or_panic
+    assert_eq [0_u16], client.read_holding_registers(0, 1).or_panic
+    silent.close
+  end
+end
+
+test "keeps going when transaction ids start over" do
+  with_device do |client, device|
+    device.holding_registers[0] = 8_u16
+    65540.times { assert_eq 8_u16, client.read_holding_registers(0, 1).or_panic[0] }
+    assert_eq 65540, device.requests
+  end
+end
+
+test "reaches the first and the last unit id" do
+  with_device do |client, device|
+    [0, 247, 255].each do |unit|
+      other = ModbusClient.new("127.0.0.1", device.port, unit_id: unit)
+      assert_eq [0_u16], other.read_holding_registers(0, 1).or_panic
+      other.close
+    end
+  end
+end
+
+test "closes twice, and connects again after a close" do
+  with_device do |client, device|
+    client.close
+    client.read_coils(0, 1).or_panic
+    client.close
+    client.close
+    assert !client.connected?, "closed"
+    client.read_coils(0, 1).or_panic
+    assert client.connected?, "connected again"
+  end
+end
+
+test "refuses settings that make no sense" do
+  assert_panics("port 0") { ModbusClient.new("127.0.0.1", 0) }
+  assert_panics("port 65536") { ModbusClient.new("127.0.0.1", 65536) }
+  assert_panics("unit id 256") { ModbusClient.new("127.0.0.1", unit_id: 256) }
+  assert_panics("timeout 0") { ModbusClient.new("127.0.0.1", timeout_ms: 0) }
+end
+
+test "asks a read again when told to, but never a write" do
+  with_device do |_, device|
+    client = ModbusClient.new("127.0.0.1", device.port, timeout_ms: 200, retries: 2, allow_writes: true)
+    device.fault = Fault::Disconnect
+    assert_error(ModbusError) { client.read_coils(0, 1) }
+    assert_eq 3, device.requests
+    assert_error(ModbusError) { client.write_coil(0, true) }
+    assert_eq 4, device.requests
+    device.fault = Fault::None
+    assert_error(ModbusError) { client.read_coils(5000, 1) }
+    assert_eq 5, device.requests
+    client.close
+  end
+end
+
+test "succeeds on a second try" do
+  with_device do |_, device|
+    client = ModbusClient.new("127.0.0.1", device.port, timeout_ms: 200, retries: 1)
+    device.holding_registers[0] = 6_u16
+    device.fault = Fault::Silent
+    group do |g|
+      g.spawn(unit: :same) do
+        sleep(100)
+        device.fault = Fault::None
+        0
+      end
+      assert_eq [6_u16], client.read_holding_registers(0, 1).or_panic
+      0
+    end
+    client.close
+  end
+end
+
+test "reads what a device says it is" do
+  with_device do |client, device|
+    device.identity = ["ACME", "PLC-1", "v3", "", "Big PLC"]
+    assert_eq ["ACME", "PLC-1", "v3"], client.identify.or_panic.map { |object| object.text }
+    assert_eq ["ACME", "PLC-1", "v3", "", "Big PLC"], client.identify(2).or_panic.map { |object| object.text }
+    assert_eq ErrorKind::InvalidRequest, assert_error(ModbusError) { client.identify(9) }.kind
+  end
+end
+
+test "puts together an identification of several pages" do
+  with_device do |client, device|
+    device.identity = ["a" * 200, "b" * 200, "c" * 200]
+    assert_eq [200, 200, 200], client.identify.or_panic.map { |object| object.value.size }
+    assert_eq 3, device.requests
+  end
+end
+
+test "hangs up on one client too many, and takes the next when one leaves" do
+  device = ModbusSimulator.new(max_clients: 2)
+  group do |g|
+    g.spawn(unit: :same) do
+      device.serve
+      0
+    end
+    clients = Array(ModbusClient).new(3) { |_| ModbusClient.new("127.0.0.1", device.port, timeout_ms: 500) }
+    2.times { |i| clients[i].read_coils(0, 1).or_panic }
+    error = assert_error(ModbusError) { clients[2].read_coils(0, 1) }
+    assert_eq ErrorKind::Connection, error.kind
+    assert_eq 2, device.clients
+    clients[0].close
+    sleep(50)
+    clients[2].read_coils(0, 1).or_panic
+    clients[1].read_coils(0, 1).or_panic
+    clients.each { |client| client.close }
+    device.close
+    0
+  end
+end

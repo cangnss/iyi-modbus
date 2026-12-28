@@ -1,0 +1,107 @@
+# How much load a Modbus TCP server and this client carry.
+#
+#     iyi build --release -o modbus modbus.iyi
+#     iyi build --release -o load bench/load.iyi
+#     ./modbus simulate --port 5020 --max-clients 1000
+#     ./load 127.0.0.1 5020 50 10          # 50 clients for 10 seconds
+#     ./load 127.0.0.1 5020 50 10 100      # each asking every 100 ms
+#
+# Each client writes numbers of its own to ten registers of its own and reads
+# them back, so an answer that went to the wrong client is found, not only
+# counted. For a simulator or a test device, never one in use: it writes.
+module bench/load
+
+import std/int
+import std/time::{Time}
+import client::{ModbusClient}
+import protocol::{ModbusError}
+
+args = Program.args
+if args.size < 4 || args.size > 5
+  puts "usage: load HOST PORT CLIENTS SECONDS [EVERY_MS]"
+  exit 2
+end
+host = args[0]
+port = args[1].to_i
+clients = args[2].to_i
+seconds = args[3].to_i
+every = args.size == 5 ? args[4].to_i : 0
+if clients < 1 || seconds < 1 || every < 0
+  puts "CLIENTS and SECONDS must be positive"
+  exit 2
+end
+
+def now : Float64
+  Time.monotonic.total_milliseconds
+end
+
+# How many requests took each hundredth of a millisecond, the last place for
+# all that took a second or more: counting, unlike keeping every time, needs
+# no more memory the longer it runs.
+PLACES = 100000
+times = Array(Int32).new(PLACES + 1) { |_| 0 }
+total = 0
+slowest = 0.0
+errors = 0
+wrong = 0
+reasons = {} of String => Int32
+started = now
+finish = started + seconds * 1000
+
+group do |g|
+  clients.times do |number|
+    g.spawn(unit: :same) do
+      client = ModbusClient.new(host, port, timeout_ms: 5000, allow_writes: true)
+      # The simulator has 1000 registers: clients past the hundredth share.
+      own = number < 100
+      address = number % 100 * 10
+      round = 0
+      # Spread the clients over the pause rather than asking all at once.
+      sleep(every * number // clients) if every > 0
+      while now < finish
+        round += 1
+        values = Array(UInt16).new(10) { |i| ((number * 7919 + round * 31 + i) & 0xFFFF).to_u16 }
+        before = now
+        result = own && round % 10 == 1 ? client.write_registers(address, values) : client.read_holding_registers(address, 10)
+        spent = now - before
+        place = (spent * 100).to_i
+        times[place < PLACES ? place : PLACES] += 1
+        total += 1
+        slowest = spent if spent > slowest
+        case result
+        when ModbusError
+          errors += 1
+          reasons[result.message] = (reasons[result.message]? || 0) + 1
+        when Array(UInt16)
+          if own
+            last = round - (round - 1) % 10
+            expected = Array(UInt16).new(10) { |i| ((number * 7919 + last * 31 + i) & 0xFFFF).to_u16 }
+            wrong += 1 if result != expected
+          end
+        end
+        sleep(every) if every > 0
+      end
+      client.close
+      0
+    end
+  end
+  0
+end
+
+took = (now - started) / 1000
+
+# The time *part* of the requests took no longer than.
+def within(times : Array(Int32), total : Int32, part : Float64) : Float64
+  left = (total * part).to_i
+  times.size.times do |place|
+    left -= times[place]
+    return (place + 1) / 100.0 if left <= 0
+  end
+  times.size / 100.0
+end
+
+puts "#{clients} clients, #{took.round(1)} s: #{total} requests, #{(total / took).to_i} a second"
+puts "milliseconds: half within #{within(times, total, 0.5)}, 95% #{within(times, total, 0.95)}, 99% #{within(times, total, 0.99)}, slowest #{slowest.round(2)}"
+puts "errors: #{errors}, wrong answers: #{wrong}"
+reasons.each { |reason, count| puts "  #{count} x #{reason}" }
+exit 1 if errors > 0 || wrong > 0

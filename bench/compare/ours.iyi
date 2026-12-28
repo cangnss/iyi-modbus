@@ -1,0 +1,64 @@
+# This package in the comparison; see run.py.
+module bench/compare/ours
+
+import std/int
+import std/time::{Time}
+import client::{ModbusClient}
+import protocol::{ModbusError}
+import simulator::{ModbusSimulator}
+
+if Program.args[0] == "serve"
+  device = ModbusSimulator.new("127.0.0.1", Program.args[1].to_i, max_clients: 2000)
+  10.times { |i| device.holding_registers[i] = (7 * i).to_u16 }
+  device.serve
+  exit 0
+end
+port, count, seconds, every = Program.args.map { |word| word.to_i }
+
+def now : Float64
+  Time.monotonic.total_milliseconds
+end
+
+right = Array(UInt16).new(10) { |i| (7 * i).to_u16 }
+PLACES = 1000000
+times = Array(Int32).new(PLACES + 1) { |_| 0 }
+total = 0
+wrong = 0
+start = 0.0
+group do |g|
+  clients = Array(ModbusClient).new(count) { |_| ModbusClient.new("127.0.0.1", port, timeout_ms: 10000) }
+  clients.each { |client| client.read_holding_registers(0, 10).or_panic }
+  start = now
+  finish = start + seconds * 1000
+  clients.each_with_index do |client, i|
+    g.spawn(unit: :same) do
+      due = start + every * i / count
+      while now < finish
+        if every > 0
+          sleep((due - now).to_i32) if due - now >= 1.0
+          due += every
+        end
+        before = now
+        wrong += 1 if client.read_holding_registers(0, 10) != right
+        place = ((now - before) * 1000).to_i
+        times[place < PLACES ? place : PLACES] += 1
+        total += 1
+      end
+      client.close
+      0
+    end
+  end
+  0
+end
+took = (now - start) / 1000
+
+def within(times : Array(Int32), total : Int32, part : Float64) : Float64
+  left = (total * part).to_i
+  times.size.times do |place|
+    left -= times[place]
+    return place / 1000.0 if left <= 0
+  end
+  1000.0
+end
+
+puts "#{total} #{wrong} #{took.round(1)} #{within(times, total, 0.5)} #{within(times, total, 0.99)}"

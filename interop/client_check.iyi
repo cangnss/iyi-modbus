@@ -1,0 +1,66 @@
+# Reads and writes the pymodbus server check.py starts. Exits 1 at the first
+# difference.
+module interop/client_check
+
+import std/int
+import std/file::{File}
+import std/tls::{TlsConfig, TlsIdentity, TlsVersion}
+import std/x509::{Certificate}
+import client::{ModbusClient}
+import protocol::{Framing, ModbusError}
+import serial::{SerialDialer}
+import stream::{TcpDialer}
+import tls::{TlsDialer}
+import udp::{UdpDialer}
+import values::{from_float32, from_float64, from_int32, from_int64, from_text}
+import values::{WordOrder, to_float32, to_float64, to_int64, to_text}
+
+how = Program.args[0]
+where = Program.args[1]
+client = case how
+         when "tcp"          then ModbusClient.new("127.0.0.1", where.to_i, allow_writes: true)
+         when "rtu"          then ModbusClient.new(TcpDialer.new("127.0.0.1", where.to_i), Framing::Rtu, allow_writes: true)
+         when "ascii"        then ModbusClient.new(TcpDialer.new("127.0.0.1", where.to_i), Framing::Ascii, allow_writes: true)
+         when "udp"          then ModbusClient.new(UdpDialer.new("127.0.0.1", where.to_i), Framing::Udp, allow_writes: true)
+         when "ascii-serial" then ModbusClient.new(SerialDialer.new(where, 19200), Framing::Ascii, allow_writes: true)
+         when "serial"       then ModbusClient.new(SerialDialer.new(where, 19200), Framing::Rtu, allow_writes: true)
+         else
+           folder = Program.args[2]
+           config = TlsConfig.new
+           config.roots = Certificate.from_pem(File.read("#{folder}/ca.pem")).or_panic
+           config.identity = TlsIdentity.from_pem(File.read("#{folder}/client.pem"), File.read("#{folder}/client.key")).or_panic
+           config.min_version = TlsVersion::TLS12 if how == "tls12"
+           ModbusClient.new(TlsDialer.new("localhost", where.to_i, config), allow_writes: true, timeout_ms: 5000)
+         end
+
+assert_eq [555_u16, 0_u16, 100_u16], client.read_holding_registers(107, 3).or_panic
+assert_eq [10_u16, 65535_u16], client.read_input_registers(8, 2).or_panic
+assert_eq 25.0_f32, to_float32(client.read_holding_registers(120, 2).or_panic).or_panic
+assert_eq -2_i64, to_int64(client.read_holding_registers(130, 4).or_panic).or_panic
+assert_eq -118.625, to_float64(client.read_holding_registers(134, 4).or_panic, 0, WordOrder::CDAB).or_panic
+assert_eq "SN-42", to_text(client.read_holding_registers(140, 4).or_panic, 0, 4).or_panic
+assert_eq ["ACME", "PLC-1", "v3"], client.identify.or_panic.map { |object| object.text }
+assert_eq ["ACME", "PLC-1", "v3", "http://acme.example", "Big PLC", "Mark 1", "press"], client.identify(2).or_panic.map { |object| object.text }
+assert_eq [true, false, true, true, false, false, true, true, true, false], client.read_coils(19, 10).or_panic
+assert_eq [false, true, true], client.read_discrete_inputs(30, 3).or_panic
+assert_eq 125, client.read_holding_registers(0, 125).or_panic.size
+
+client.write_register(50, 4321_u16).or_panic
+client.write_registers(51, [1_u16, 2_u16, 65535_u16]).or_panic
+assert_eq [4321_u16, 1_u16, 2_u16, 65535_u16], client.read_holding_registers(50, 4).or_panic
+client.write_coil(60, true).or_panic
+client.write_coils(61, [false, true, true, false, true, true, false, true, true]).or_panic
+assert_eq [true, false, true, true, false, true, true, false, true, true], client.read_coils(60, 10).or_panic
+
+# check.py has pymodbus read these.
+client.write_registers(150, from_float32(-118.625_f32)).or_panic
+client.write_registers(152, from_int32(-123456789)).or_panic
+client.write_registers(154, from_float64(3.141592653589793)).or_panic
+client.write_registers(158, from_int64(-1234567890123456789_i64)).or_panic
+client.write_registers(162, from_text("Hello", 4).or_panic).or_panic
+client.write_registers(166, from_float32(25.5_f32, WordOrder::CDAB)).or_panic
+
+refusal = client.read_holding_registers(5000, 1)
+assert refusal.is_a?(ModbusError) && refusal.exception_code == 2, "exception 2 past the table"
+client.close
+puts "ok - this client agrees with a pymodbus server over #{how}"

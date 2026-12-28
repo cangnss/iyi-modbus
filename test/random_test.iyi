@@ -1,0 +1,152 @@
+# Thousands of random inputs. The seed is fixed, so a failure repeats. A panic
+# anywhere fails the case: bytes from a network must never end the program.
+module test/random_test
+
+import std/int
+import std/random::{Random}
+import std/slice::{Bytes, Slice}
+import protocol::{HEADER_SIZE, MAX_PDU, ModbusError, check_echo, frame, pack_bits, parse_bits, parse_header, parse_registers}
+import protocol::{parse_ascii, parse_identification, parse_rtu, read_request, rtu_response_size, unpack_bits, write_register_request, write_registers_request}
+import simulator::{ModbusSimulator}
+import values::{WordOrder, from_float32, from_float64, from_uint64, to_float32, to_float64, to_uint32, to_uint64}
+
+def noise(random : Random, size : Int32) : Bytes
+  Bytes.new(size) { |_| random.rand(256).to_u8 }
+end
+
+test "reads 20000 random responses without a panic" do
+  random = Random.new(1_u64)
+  20000.times do
+    pdu = noise(random, random.rand(MAX_PDU + 1))
+    # Half of them start like a real answer, to get past the first check.
+    if pdu.size > 2 && random.rand(2) == 0
+      pdu[0] = (1 + random.rand(4)).to_u8
+      pdu[1] = (pdu.size - 2).to_u8
+    end
+    count = 1 + random.rand(125)
+    registers = parse_registers(pdu, 3, count)
+    assert_eq count, registers.size if registers.is_a?(Array(UInt16))
+    bits = parse_bits(pdu, 1, count)
+    assert_eq count, bits.size if bits.is_a?(Array(Bool))
+    check_echo(pdu, write_register_request(1, 3_u16).or_panic)
+  end
+end
+
+test "accepts only headers with a possible size" do
+  random = Random.new(2_u64)
+  accepted = 0
+  20000.times do
+    bytes = noise(random, HEADER_SIZE)
+    if random.rand(2) == 0
+      bytes[2] = 0_u8
+      bytes[3] = 0_u8
+      bytes[4] = random.rand(2).to_u8
+    end
+    header = parse_header(bytes)
+    next if header.is_a?(ModbusError)
+    accepted += 1
+    assert header.pdu_size >= 1 && header.pdu_size <= MAX_PDU, "size #{header.pdu_size}"
+  end
+  assert accepted > 1000, "only #{accepted} were accepted"
+end
+
+test "answers 20000 random requests with a valid PDU" do
+  random = Random.new(3_u64)
+  device = ModbusSimulator.new(size: 100)
+  20000.times do
+    request = noise(random, 1 + random.rand(20))
+    if random.rand(4) > 0
+      request[0] = [1, 2, 3, 4, 5, 6, 15, 16, 43][random.rand(9)].to_u8
+      request[1] = 0_u8 if request.size > 1
+      request[3] = 0_u8 if request.size > 3
+    end
+    answer = device.respond(request)
+    assert answer.size >= 2 && answer.size <= MAX_PDU, "#{request.hexstring} got #{answer.size} bytes"
+    refused = answer[0].to_i32 == (request[0].to_i32 | 0x80) && answer.size == 2
+    assert refused || answer[0] == request[0], request.hexstring
+  end
+  device.close
+end
+
+test "packs and unpacks bits of every length" do
+  random = Random.new(4_u64)
+  (1..300).each do |size|
+    bits = Array(Bool).new(size) { |_| random.rand(2) == 1 }
+    packed = pack_bits(bits)
+    assert_eq (size + 7) // 8, packed.size
+    assert_eq bits, unpack_bits(packed, 0, size)
+  end
+end
+
+test "writes registers and reads the same ones back" do
+  random = Random.new(5_u64)
+  device = ModbusSimulator.new
+  500.times do
+    count = 1 + random.rand(123)
+    address = random.rand(1000 - count + 1)
+    values = Array(UInt16).new(count) { |_| random.rand(65536).to_u16 }
+    device.respond(write_registers_request(address, values).or_panic)
+    answer = device.respond(read_request(3, address, count).or_panic)
+    assert_eq values, parse_registers(answer, 3, count).or_panic
+  end
+  device.close
+end
+
+test "frames and reads back every header" do
+  random = Random.new(6_u64)
+  2000.times do
+    id = random.rand(65536)
+    unit = random.rand(256)
+    size = 1 + random.rand(MAX_PDU)
+    header = parse_header(frame(id, unit, Bytes.new(size))[0, HEADER_SIZE]).or_panic
+    assert_eq id, header.transaction_id
+    assert_eq unit, header.unit_id
+    assert_eq size, header.pdu_size
+  end
+end
+
+test "joins any 32-bit number from its two registers" do
+  random = Random.new(7_u64)
+  2000.times do
+    high = random.rand(65536)
+    low = random.rand(65536)
+    wanted = high.to_u32 * 65536_u32 + low.to_u32
+    assert_eq wanted, to_uint32([high.to_u16, low.to_u16], 0, WordOrder::ABCD).or_panic
+    assert_eq wanted, to_uint32([low.to_u16, high.to_u16], 0, WordOrder::CDAB).or_panic
+  end
+end
+
+test "reads 20000 random RTU answers and identifications without a panic" do
+  random = Random.new(8_u64)
+  20000.times do
+    bytes = noise(random, 256)
+    bytes[1] = [1, 3, 6, 16, 43, 0x83][random.rand(6)].to_u8 if random.rand(4) > 0
+    filled = random.rand(257)
+    size = rtu_response_size(bytes, filled)
+    assert size >= 5 && size <= 256, "size #{size}" if size.is_a?(Int32)
+    parse_rtu(bytes[0, filled], 1)
+    parse_ascii(bytes[0, filled], 1)
+    pdu = noise(random, random.rand(40))
+    if pdu.size > 6
+      pdu[0] = 43_u8
+      pdu[1] = 14_u8
+      pdu[6] = random.rand(4).to_u8
+      (pdu.size - 7).times { |i| pdu[7 + i] = random.rand(12).to_u8 }
+    end
+    parse_identification(pdu)
+  end
+end
+
+test "gives back the registers of any float, in every order" do
+  random = Random.new(9_u64)
+  orders = [WordOrder::ABCD, WordOrder::CDAB, WordOrder::BADC, WordOrder::DCBA]
+  5000.times do |n|
+    order = orders[n % 4]
+    registers = Array(UInt16).new(4) { |_| random.rand(65536).to_u16 }
+    assert_eq registers, from_uint64(to_uint64(registers, 0, order).or_panic, order)
+    double = to_float64(registers, 0, order).or_panic
+    assert_eq registers, from_float64(double, order) if double == double
+    single = to_float32(registers, 0, order).or_panic
+    assert_eq registers[0, 2], from_float32(single, order) if single == single
+  end
+end

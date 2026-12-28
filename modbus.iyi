@@ -1,0 +1,288 @@
+# A command line for the package: read a device, or be one.
+#
+#     iyi run modbus.iyi -- read holding 0 10 --host 192.168.1.50
+#     iyi run modbus.iyi -- read input 1 1 --type int16 --scale 0.1 --serial /dev/ttyUSB0
+#     iyi run modbus.iyi -- identify --host 192.168.1.50
+#     iyi run modbus.iyi -- simulate --port 5020
+#
+# There is no command that writes, on purpose.
+module modbus
+
+import std/file::{File, IOError}
+import std/float
+import std/int
+import std/option_parser::{OptionParser}
+import std/regex::{Regex}
+import std/text
+import std/tls::{TlsConfig, TlsIdentity, TlsVersion}
+import std/x509::{Certificate}
+import client::{ModbusClient}
+import protocol::{Framing, ModbusError}
+import serial::{Parity, SerialDialer}
+import simulator::{ModbusSimulator}
+import stream::{Dialer, TcpDialer}
+import tls::{TlsDialer}
+import udp::{UdpDialer}
+import values::{WordOrder, to_float32, to_float64, to_int16, to_int32, to_int64, to_text, to_uint32, to_uint64}
+
+USAGE = "usage: modbus read TABLE ADDRESS COUNT [options]\n" +
+        "       modbus identify [options]\n" +
+        "       modbus simulate [options]\n" +
+        "TABLE is coils, discrete, holding or input. COUNT is how many values, or for\n" +
+        "text how many registers.\n" +
+        "options:"
+
+def stop(reason : String) : NoReturn
+  STDERR.puts "modbus: #{reason}"
+  exit 2
+end
+
+def number(text : String, name : String, least : Int32, most : Int32) : Int32
+  value = text.to_i?
+  return value if value.is_a?(Int32) && value >= least && value <= most
+  stop("#{name} is #{text}, not a number from #{least} to #{most}")
+end
+
+def contents(path : String) : String
+  text = File.read?(path)
+  stop(text.message) if text.is_a?(IOError)
+  text
+end
+
+# How to show registers.
+struct Format
+  getter type : String
+  getter order : WordOrder
+  # nil when values are shown as they are.
+  getter scale : Float64?
+  # The digits after the point in the scale, which is all a scaled whole
+  # number can have.
+  getter digits : Int32
+
+  def initialize(@type : String, @order : WordOrder, @scale : Float64?, @digits : Int32)
+  end
+
+  # How many registers one value takes.
+  def width : Int32
+    case type
+    when "int32", "uint32", "float32" then 2
+    when "int64", "uint64", "float64" then 4
+    else                                   1
+    end
+  end
+
+  def show(registers : Array(UInt16), index : Int32) : String | ModbusError
+    case type
+    when "int16"   then scaled(to_int16(registers, index)!)
+    when "uint32"  then scaled(to_uint32(registers, index, order)!)
+    when "int32"   then scaled(to_int32(registers, index, order)!)
+    when "uint64"  then scaled(to_uint64(registers, index, order)!)
+    when "int64"   then scaled(to_int64(registers, index, order)!)
+    when "float32" then scaled_float(to_float32(registers, index, order)!)
+    when "float64" then scaled_float(to_float64(registers, index, order)!)
+    else                scaled(registers[index])
+    end
+  end
+
+  private def scaled(value) : String
+    factor = scale
+    return value.to_s if factor.nil?
+    (value.to_f64 * factor).round(digits).to_s
+  end
+
+  private def scaled_float(value) : String
+    factor = scale
+    return value.to_s if factor.nil?
+    (value.to_f64 * factor).to_s
+  end
+end
+
+def read_once(client : ModbusClient, table : String, address : Int32, count : Int32, format : Format) : Nil | ModbusError | Cancelled
+  if table == "coils" || table == "discrete"
+    bits = table == "coils" ? client.read_coils(address, count)! : client.read_discrete_inputs(address, count)!
+    bits.size.times { |i| puts "#{address + i}\t#{bits[i]}" }
+    return nil
+  end
+  size = count * format.width
+  registers = table == "holding" ? client.read_holding_registers(address, size)! : client.read_input_registers(address, size)!
+  if format.type == "text"
+    puts "#{address}\t#{to_text(registers, 0, size, swapped: format.order == WordOrder::BADC)!}"
+    return nil
+  end
+  index = 0
+  while index < size
+    puts "#{address + index}\t#{format.show(registers, index)!}"
+    index += format.width
+  end
+  nil
+end
+
+host = "127.0.0.1"
+port = ""
+unit = "1"
+timeout = "1000"
+retries = "0"
+every = "0"
+type = "uint16"
+order = "ABCD"
+scale = ""
+serial = ""
+baud = "9600"
+parity = "none"
+stop_bits = "1"
+ca = ""
+certificate = ""
+key = ""
+use_tls = false
+tls12 = false
+rtu = false
+ascii = false
+udp = false
+data_bits = "8"
+max_clients = "200"
+help = false
+
+options = OptionParser.new
+options.banner = USAGE
+options.on("--host HOST", "address of the device, or to listen on (127.0.0.1)") { |v| host = v }
+options.on("--port PORT", "TCP port (502, or 802 with --tls)") { |v| port = v }
+options.on("--unit ID", "unit id (1)") { |v| unit = v }
+options.on("--timeout MS", "how long to wait for an answer (1000)") { |v| timeout = v }
+options.on("--retries N", "ask again after a failure, up to N times (0)") { |v| retries = v }
+options.on("--every MS", "read again and again, this far apart") { |v| every = v }
+options.on("--type TYPE", "uint16, int16, uint32, int32, uint64, int64, float32, float64 or text") { |v| type = v }
+options.on("--order ORDER", "byte order: ABCD (usual), CDAB, BADC or DCBA") { |v| order = v }
+options.on("--scale FACTOR", "multiply by this, such as 0.1") { |v| scale = v }
+options.on("--serial PATH", "Modbus RTU on this serial line, such as #{SerialDialer.example}") { |v| serial = v }
+options.on("--baud RATE", "speed of the serial line (9600)") { |v| baud = v }
+options.on("--parity KIND", "none, even or odd (none)") { |v| parity = v }
+options.on("--stop-bits N", "1 or 2 (1)") { |v| stop_bits = v }
+options.on("--data-bits N", "7 or 8 (8)") { |v| data_bits = v }
+options.on("--ascii", "Modbus ASCII, on a serial line or over TCP") { ascii = true }
+options.on("--udp", "Modbus over UDP") { udp = true }
+options.on("--rtu", "RTU messages over TCP, for plain serial converters") { rtu = true }
+options.on("--tls", "Modbus over TLS") { use_tls = true }
+options.on("--ca FILE", "trust the certificates in this PEM file, not the system's") { |v| ca = v }
+options.on("--cert FILE", "this client's certificate, PEM") { |v| certificate = v }
+options.on("--key FILE", "this client's private key, PEM") { |v| key = v }
+options.on("--tls12", "allow TLS 1.2 as well as 1.3") { tls12 = true }
+options.on("--max-clients N", "how many clients to simulate a device for at once (200)") { |v| max_clients = v }
+options.on("-h", "--help", "print this") { help = true }
+options.invalid_option { |flag| stop("unknown option #{flag}") }
+options.missing_option { |flag| stop("#{flag} needs a value") }
+words = options.parse
+
+if help || words.empty?
+  puts options.help
+  exit(help ? 0 : 2)
+end
+
+stop("--serial cannot be used with --tls, --udp or --rtu") if serial != "" && (use_tls || udp || rtu)
+stop("only one of --tls, --udp, --rtu and --ascii can be used") if [use_tls, udp, rtu, ascii].count { |on| on } > 1
+stop("--ca, --cert, --key and --tls12 need --tls") if !use_tls && (ca != "" || certificate != "" || key != "" || tls12)
+stop("--cert and --key go together") if (certificate == "") != (key == "")
+port_number = port == "" ? (use_tls ? 802 : 502) : number(port, "--port", 1, 65535)
+
+if words[0] == "simulate"
+  stop("simulate takes no arguments") if words.size != 1
+  stop("simulate speaks plain Modbus TCP only") if serial != "" || use_tls || udp || rtu || ascii
+  device = ModbusSimulator.new(host, port_number, max_clients: number(max_clients, "--max-clients", 1, 100000))
+  device.input_registers[1] = 235_u16
+  device.input_registers[2] = 480_u16
+  puts "simulating a device on #{host}:#{device.port}; Ctrl+C stops it"
+  puts "input registers 1 and 2 are a temperature (23.5) and a humidity (48.0), times ten"
+  STDOUT.flush
+  device.serve
+  exit 0
+end
+
+framing = ascii ? Framing::Ascii : rtu || serial != "" ? Framing::Rtu : udp ? Framing::Udp : Framing::Tcp
+if serial != ""
+  stop("--serial is a line's name, such as #{SerialDialer.example}") unless SerialDialer.name?(serial)
+  kind = case parity
+         when "none" then Parity::None
+         when "even" then Parity::Even
+         when "odd"  then Parity::Odd
+         else             stop("--parity is #{parity}, not none, even or odd")
+         end
+  dialer = SerialDialer.new(serial, number(baud, "--baud", 1, 4000000), kind, number(stop_bits, "--stop-bits", 1, 2), number(data_bits, "--data-bits", 7, 8))
+elsif use_tls
+  config = TlsConfig.new
+  config.min_version = TlsVersion::TLS12 if tls12
+  if ca != ""
+    roots = Certificate.from_pem(contents(ca))
+    stop("#{ca}: #{roots.message}") if roots.is_a?(::Error)
+    stop("#{ca} holds no certificate") if roots.empty?
+    config.roots = roots
+  end
+  if certificate != ""
+    identity = TlsIdentity.from_pem(contents(certificate), contents(key))
+    stop(identity.message) if identity.is_a?(::Error)
+    config.identity = identity
+  end
+  dialer = TlsDialer.new(host, port_number, config)
+elsif udp
+  dialer = UdpDialer.new(host, port_number)
+else
+  dialer = TcpDialer.new(host, port_number)
+end
+
+on_line = framing == Framing::Rtu || framing == Framing::Ascii
+least_unit = on_line ? 1 : 0
+most_unit = on_line ? 247 : 255
+client = ModbusClient.new(dialer, framing, unit_id: number(unit, "--unit", least_unit, most_unit),
+  timeout_ms: number(timeout, "--timeout", 1, 600000), retries: number(retries, "--retries", 0, 100))
+
+case words[0]
+when "read"
+  stop("read takes TABLE ADDRESS COUNT") if words.size != 4
+  table = words[1]
+  stop("#{table} is not coils, discrete, holding or input") unless ["coils", "discrete", "holding", "input"].includes?(table)
+  unless ["uint16", "int16", "uint32", "int32", "uint64", "int64", "float32", "float64", "text"].includes?(type)
+    stop("--type is #{type}, which is not a type; see --help")
+  end
+  word_order = case order
+               when "ABCD" then WordOrder::ABCD
+               when "CDAB" then WordOrder::CDAB
+               when "BADC" then WordOrder::BADC
+               when "DCBA" then WordOrder::DCBA
+               else             stop("--order is #{order}, not ABCD, CDAB, BADC or DCBA")
+               end
+  factor = nil
+  digits = 0
+  if scale != ""
+    stop("--scale does not go with text") if type == "text"
+    factor = scale.to_f?
+    stop("--scale is #{scale}, not a number like 0.1") if factor.nil? || !scale.matches?(/\A-?[0-9]+(\.[0-9]+)?\z/)
+    point = scale.index(".")
+    digits = scale.size - point - 1 unless point.nil?
+  end
+  address = number(words[2], "ADDRESS", 0, 65535)
+  count = number(words[3], "COUNT", 1, 2000)
+  pause = number(every, "--every", 0, 86400000)
+  format = Format.new(type, word_order, factor, digits)
+  loop do
+    result = read_once(client, table, address, count, format)
+    if result.is_a?(::Error)
+      STDERR.puts result.message
+      exit 1 if pause == 0
+    end
+    break if pause == 0
+    STDOUT.flush
+    sleep(pause)
+  end
+when "identify"
+  stop("identify takes no arguments") if words.size != 1
+  # Everything there is, or the three basic objects from a device that
+  # refuses to say more.
+  found = client.identify(3)
+  found = client.identify(1) if found.is_a?(ModbusError) && found.exception_code == 3
+  if found.is_a?(::Error)
+    STDERR.puts found.message
+    exit 1
+  end
+  found.each { |object| puts "#{object.name || "object #{object.id}"}\t#{object.text}" }
+else
+  stop("unknown command #{words[0]}")
+end
+client.close

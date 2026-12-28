@@ -1,0 +1,317 @@
+# A Modbus TCP device that is not there: a server over four tables in
+# memory, which can also be told to misbehave the way real ones do.
+#
+#     device = ModbusSimulator.new("127.0.0.1", 5020)
+#     device.holding_registers[0] = 235_u16
+#     device.serve # until `close`
+#
+# For tests and for trying a client. It does not authenticate anybody, as
+# Modbus itself does not, so keep it on a network you trust.
+module simulator
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket, SocketError}
+import protocol::{DEVICE_IDENTIFICATION, ENCAPSULATED, HEADER_SIZE, Header, MAX_PDU, ModbusError}
+import protocol::{MAX_READ_BITS, MAX_READ_REGISTERS, MAX_WRITE_BITS, MAX_WRITE_REGISTERS}
+import protocol::{READ_COILS, READ_DISCRETE_INPUTS, READ_HOLDING_REGISTERS, READ_INPUT_REGISTERS}
+import protocol::{WRITE_MULTIPLE_COILS, WRITE_MULTIPLE_REGISTERS, WRITE_SINGLE_COIL, WRITE_SINGLE_REGISTER}
+import protocol::{frame, pack_bits, parse_header, read_u16, unpack_bits, write_u16}
+
+# How the simulator answers.
+pub enum Fault
+  # As it should.
+  None
+  # Not at all.
+  Silent
+  # With a closed connection.
+  Disconnect
+  # With half of the response, then a closed connection.
+  Truncate
+  # With the right response, a byte at a time.
+  Fragment
+  # With another request's transaction id.
+  WrongTransaction
+  # With another device's unit id.
+  WrongUnit
+  # With bytes that are not Modbus.
+  Garbage
+  # With a header that claims more than Modbus allows.
+  Oversized
+  # With exception 6, server device busy.
+  Busy
+end
+
+pub class ModbusSimulator
+  getter coils : Array(Bool)
+  getter discrete_inputs : Array(Bool)
+  getter holding_registers : Array(UInt16)
+  getter input_registers : Array(UInt16)
+  # How the next responses go wrong, until it is set back.
+  property fault : Fault
+  # How long to wait before each response.
+  property delay_ms : Int32
+  # What it says it is: vendor, product code, revision, and on through the
+  # named objects of the specification.
+  property identity : Array(String)
+  # How many clients it talks to at once. One more is hung up on, as devices
+  # do, most of them after far fewer.
+  getter max_clients : Int32
+  # Clients connected now.
+  getter clients : Int32
+  # Requests received so far.
+  getter requests : Int32
+  @listener : IyiSocket
+
+  # Listens on *host* and *port* (0: the system picks one, see `port`).
+  # Each table holds *size* items.
+  def initialize(host : String = "127.0.0.1", port : Int32 = 0, *, size : Int32 = 1000, @max_clients : Int32 = 200)
+    raise "size #{size} is not 1 to 65536" if size < 1 || size > 65536
+    raise "max clients #{@max_clients} is not positive" if @max_clients < 1
+    @clients = 0
+    @coils = Array(Bool).new(size) { |_| false }
+    @discrete_inputs = Array(Bool).new(size) { |_| false }
+    @holding_registers = Array(UInt16).new(size) { |_| 0_u16 }
+    @input_registers = Array(UInt16).new(size) { |_| 0_u16 }
+    @fault = Fault::None
+    @delay_ms = 0
+    @requests = 0
+    @identity = ["iyi-modbus", "SIMULATOR", "0.2.0"]
+    @listener = IyiSocket.listen(host, port)
+  end
+
+  def port : Int32
+    @listener.local_port
+  end
+
+  # Stops `serve`.
+  def close : Nil
+    @listener.close unless @listener.closed?
+  end
+
+  # Serves clients, each in a task of its own, until `close`.
+  def serve : Nil
+    group do |g|
+      until @listener.closed?
+        client = @listener.accept
+        break if client.is_a?(Cancelled)
+        if client.is_a?(SocketError)
+          # Out of descriptors, most likely: asking again at once would only
+          # keep the processor busy.
+          break if sleep(20).is_a?(Cancelled)
+          next
+        end
+        if @clients >= @max_clients
+          client.close
+          next
+        end
+        start(g, client)
+      end
+      g.cancel_children
+      0
+    end
+  end
+
+  private def start(tasks : IyiGroup, client : IyiSocket) : Nil
+    @clients += 1
+    tasks.spawn(unit: :same) do
+      converse(client)
+      client.close unless client.closed?
+      @clients -= 1
+      0
+    end
+  end
+
+  private def converse(client : IyiSocket) : Nil
+    while true
+      head = receive(client, HEADER_SIZE)
+      return if head.nil?
+      header = parse_header(head)
+      return if header.is_a?(ModbusError)
+      pdu = receive(client, header.pdu_size)
+      return if pdu.nil?
+      @requests += 1
+      return if @delay_ms > 0 && sleep(@delay_ms).is_a?(Cancelled)
+      return unless reply(client, header, respond(pdu))
+    end
+  end
+
+  # Sends *pdu* as the fault asks; false when the connection is to end.
+  private def reply(client : IyiSocket, header : Header, pdu : Bytes) : Bool
+    id = header.transaction_id
+    unit = header.unit_id
+    whole = frame(id, unit, pdu)
+    case @fault
+    in Fault::None       then sent?(client, whole)
+    in Fault::Silent     then true
+    in Fault::Disconnect then false
+    in Fault::Truncate
+      sent?(client, whole[0, whole.size // 2])
+      false
+    in Fault::Fragment
+      index = 0
+      while index < whole.size
+        return false unless sent?(client, whole[index, 1])
+        return false if sleep(1).is_a?(Cancelled)
+        index += 1
+      end
+      true
+    in Fault::WrongTransaction then sent?(client, frame((id + 1) & 0xFFFF, unit, pdu))
+    in Fault::WrongUnit        then sent?(client, frame(id, (unit + 1) & 0xFF, pdu))
+    in Fault::Garbage          then sent?(client, Bytes.new(16, 0xFF_u8))
+    in Fault::Oversized
+      write_u16(whole, 4, 65535)
+      sent?(client, whole)
+    in Fault::Busy then sent?(client, frame(id, unit, exception(pdu[0].to_i32 & 0x7F, 6)))
+    end
+  end
+
+  private def sent?(client : IyiSocket, bytes : Bytes) : Bool
+    client.write(bytes).is_a?(Int32)
+  end
+
+  # The response PDU to the request *pdu*. Requests come from outside, so
+  # every size and address is checked before it is used.
+  def respond(pdu : Bytes) : Bytes
+    return exception(0, 1) if pdu.size == 0
+    function = pdu[0].to_i32
+    case function
+    when READ_COILS               then send_bits(pdu, @coils)
+    when READ_DISCRETE_INPUTS     then send_bits(pdu, @discrete_inputs)
+    when READ_HOLDING_REGISTERS   then send_registers(pdu, @holding_registers)
+    when READ_INPUT_REGISTERS     then send_registers(pdu, @input_registers)
+    when WRITE_SINGLE_COIL        then take_coil(pdu)
+    when WRITE_SINGLE_REGISTER    then take_register(pdu)
+    when WRITE_MULTIPLE_COILS     then take_coils(pdu)
+    when WRITE_MULTIPLE_REGISTERS then take_registers(pdu)
+    when ENCAPSULATED             then identify(pdu)
+    else                               exception(function, 1)
+    end
+  end
+
+  # As many of the objects asked for as fit in one PDU.
+  private def identify(pdu : Bytes) : Bytes
+    return exception(ENCAPSULATED, 1) if pdu.size < 2 || pdu[1].to_i32 != DEVICE_IDENTIFICATION
+    return exception(ENCAPSULATED, 3) if pdu.size != 4 || pdu[2] < 1_u8 || pdu[2] > 3_u8
+    last = pdu[2] == 1_u8 ? 3 : @identity.size
+    last = @identity.size if @identity.size < last
+    id = pdu[3].to_i32
+    return exception(ENCAPSULATED, 2) if id >= last
+    body = [] of UInt8
+    count = 0
+    while id < last
+      text = @identity[id]
+      size = text.bytesize > 244 ? 244 : text.bytesize
+      break if 7 + body.size + 2 + size > MAX_PDU
+      body << id.to_u8 << size.to_u8
+      size.times { |i| body << text.byte_at(i) }
+      count += 1
+      id += 1
+    end
+    more = id < last
+    answer = Bytes.new(7 + body.size)
+    answer[0] = pdu[0]
+    answer[1] = pdu[1]
+    answer[2] = pdu[2]
+    answer[3] = 2_u8
+    answer[4] = more ? 0xFF_u8 : 0_u8
+    answer[5] = more ? id.to_u8 : 0_u8
+    answer[6] = count.to_u8
+    body.size.times { |i| answer[7 + i] = body[i] }
+    answer
+  end
+
+  private def send_bits(pdu : Bytes, table : Array(Bool)) : Bytes
+    function = pdu[0].to_i32
+    return exception(function, 3) if pdu.size != 5
+    address = read_u16(pdu, 1)
+    count = read_u16(pdu, 3)
+    return exception(function, 3) if count < 1 || count > MAX_READ_BITS
+    return exception(function, 2) if address + count > table.size
+    packed = pack_bits(Array(Bool).new(count) { |i| table[address + i] })
+    answer = Bytes.new(2 + packed.size)
+    answer[0] = pdu[0]
+    answer[1] = packed.size.to_u8
+    packed.size.times { |i| answer[2 + i] = packed[i] }
+    answer
+  end
+
+  private def send_registers(pdu : Bytes, table : Array(UInt16)) : Bytes
+    function = pdu[0].to_i32
+    return exception(function, 3) if pdu.size != 5
+    address = read_u16(pdu, 1)
+    count = read_u16(pdu, 3)
+    return exception(function, 3) if count < 1 || count > MAX_READ_REGISTERS
+    return exception(function, 2) if address + count > table.size
+    answer = Bytes.new(2 + count * 2)
+    answer[0] = pdu[0]
+    answer[1] = (count * 2).to_u8
+    count.times { |i| write_u16(answer, 2 + i * 2, table[address + i].to_i32) }
+    answer
+  end
+
+  private def take_coil(pdu : Bytes) : Bytes
+    return exception(WRITE_SINGLE_COIL, 3) if pdu.size != 5
+    address = read_u16(pdu, 1)
+    value = read_u16(pdu, 3)
+    return exception(WRITE_SINGLE_COIL, 3) if value != 0 && value != 0xFF00
+    return exception(WRITE_SINGLE_COIL, 2) if address >= @coils.size
+    @coils[address] = value != 0
+    pdu
+  end
+
+  private def take_register(pdu : Bytes) : Bytes
+    return exception(WRITE_SINGLE_REGISTER, 3) if pdu.size != 5
+    address = read_u16(pdu, 1)
+    return exception(WRITE_SINGLE_REGISTER, 2) if address >= @holding_registers.size
+    @holding_registers[address] = read_u16(pdu, 3).to_u16
+    pdu
+  end
+
+  private def take_coils(pdu : Bytes) : Bytes
+    return exception(WRITE_MULTIPLE_COILS, 3) if pdu.size < 6
+    address = read_u16(pdu, 1)
+    count = read_u16(pdu, 3)
+    size = (count + 7) // 8
+    if count < 1 || count > MAX_WRITE_BITS || pdu[5].to_i32 != size || pdu.size != 6 + size
+      return exception(WRITE_MULTIPLE_COILS, 3)
+    end
+    return exception(WRITE_MULTIPLE_COILS, 2) if address + count > @coils.size
+    values = unpack_bits(pdu, 6, count)
+    count.times { |i| @coils[address + i] = values[i] }
+    pdu[0, 5]
+  end
+
+  private def take_registers(pdu : Bytes) : Bytes
+    return exception(WRITE_MULTIPLE_REGISTERS, 3) if pdu.size < 6
+    address = read_u16(pdu, 1)
+    count = read_u16(pdu, 3)
+    size = count * 2
+    if count < 1 || count > MAX_WRITE_REGISTERS || pdu[5].to_i32 != size || pdu.size != 6 + size
+      return exception(WRITE_MULTIPLE_REGISTERS, 3)
+    end
+    return exception(WRITE_MULTIPLE_REGISTERS, 2) if address + count > @holding_registers.size
+    count.times { |i| @holding_registers[address + i] = read_u16(pdu, 6 + i * 2).to_u16 }
+    pdu[0, 5]
+  end
+
+  private def exception(function : Int32, code : Int32) : Bytes
+    answer = Bytes.new(2)
+    answer[0] = ((function | 0x80) & 0xFF).to_u8
+    answer[1] = code.to_u8
+    answer
+  end
+
+  # Exactly *count* bytes, or nil when the client has gone.
+  private def receive(client : IyiSocket, count : Int32) : Bytes?
+    buffer = Bytes.new(count)
+    filled = 0
+    while filled < count
+      got = client.read(buffer[filled, count - filled])
+      return nil unless got.is_a?(Int32)
+      return nil if got == 0
+      filled += got
+    end
+    buffer
+  end
+end

@@ -1,0 +1,462 @@
+# The Modbus wire formats, TCP and RTU: building requests, reading responses, and the
+# one error type the package answers. No sockets here, so all of it can be
+# tested against the bytes printed in the specification.
+#
+# A message (ADU) is a 7-byte MBAP header and a PDU:
+#
+#     transaction id (2) | protocol id, always 0 (2) | length (2) | unit id (1) | PDU
+#
+# *length* counts the unit id and the PDU. Numbers are big-endian. On a serial
+# line (RTU) the same PDU is instead between the unit id and a checksum:
+#
+#     unit id (1) | PDU | CRC-16 (2), low byte first
+#
+# or, on lines set to ASCII, spelled out in hexadecimal digits:
+#
+#     ":" | unit id | PDU | LRC (1) | CR LF
+module protocol
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/text
+
+# The size of the MBAP header, the unit id included.
+pub HEADER_SIZE = 7
+# The largest PDU the specification allows.
+pub MAX_PDU = 253
+# The most a single request may ask for, per the specification.
+pub MAX_READ_BITS       = 2000
+pub MAX_READ_REGISTERS  =  125
+pub MAX_WRITE_BITS      = 1968
+pub MAX_WRITE_REGISTERS =  123
+
+pub READ_COILS               =  1
+pub READ_DISCRETE_INPUTS     =  2
+pub READ_HOLDING_REGISTERS   =  3
+pub READ_INPUT_REGISTERS     =  4
+pub WRITE_SINGLE_COIL        =  5
+pub WRITE_SINGLE_REGISTER    =  6
+pub WRITE_MULTIPLE_COILS     = 15
+pub WRITE_MULTIPLE_REGISTERS = 16
+pub ENCAPSULATED             = 43
+# The kind of encapsulated request that reads a device's identification.
+pub DEVICE_IDENTIFICATION = 14
+
+# How messages are told apart on the wire.
+pub enum Framing
+  # With the MBAP header: Modbus TCP, with or without TLS.
+  Tcp
+  # With a checksum: serial lines, and converters that pass a serial line's
+  # bytes through a TCP connection unchanged.
+  Rtu
+  # The older way to use a serial line, in text.
+  Ascii
+  # With the MBAP header, one message to a datagram.
+  Udp
+end
+
+# What sort of failure a `ModbusError` is.
+pub enum ErrorKind
+  # The arguments cannot make a valid request; nothing was sent.
+  InvalidRequest
+  # A write on a client that was not opened with `allow_writes: true`.
+  WritesDisabled
+  # The connection could not be made, or was lost.
+  Connection
+  # The device did not answer in time.
+  Timeout
+  # The device answered something that is not a valid response.
+  Protocol
+  # The device understood the request and refused it; see `exception_code`.
+  Device
+end
+
+# Every failure of the package.
+pub struct ModbusError
+  getter kind : ErrorKind
+  getter reason : String
+  # The Modbus exception code, 0 unless `kind` is `Device`.
+  getter exception_code : Int32
+
+  def initialize(@kind : ErrorKind, @reason : String, @exception_code : Int32 = 0)
+  end
+
+  # The error for the exception *code* a device answered.
+  def self.device(code : Int32) : ModbusError
+    name = case code
+           when  1 then "illegal function"
+           when  2 then "illegal data address"
+           when  3 then "illegal data value"
+           when  4 then "server device failure"
+           when  5 then "acknowledge"
+           when  6 then "server device busy"
+           when  8 then "memory parity error"
+           when 10 then "gateway path unavailable"
+           when 11 then "gateway target device failed to respond"
+           else         "unknown exception"
+           end
+    ModbusError.new(ErrorKind::Device, "device answered exception #{code}: #{name}", code)
+  end
+end
+
+impl Error for ModbusError
+  def message : String
+    "modbus: #{reason}"
+  end
+end
+
+# The fields of an MBAP header.
+pub struct Header
+  getter transaction_id : Int32
+  # The size of the PDU that follows, the unit id not counted.
+  getter pdu_size : Int32
+  getter unit_id : Int32
+
+  def initialize(@transaction_id : Int32, @pdu_size : Int32, @unit_id : Int32)
+  end
+end
+
+# One thing a device says about itself.
+pub struct DeviceObject
+  getter id : Int32
+  getter value : Bytes
+
+  def initialize(@id : Int32, @value : Bytes)
+  end
+
+  # What the specification calls it; nil for one of the maker's own.
+  def name : String?
+    case id
+    when 0 then "vendor"
+    when 1 then "product code"
+    when 2 then "revision"
+    when 3 then "vendor url"
+    when 4 then "product name"
+    when 5 then "model name"
+    when 6 then "application name"
+    else        nil
+    end
+  end
+
+  # The value as text, `?` for every byte that is not printable ASCII.
+  def text : String
+    String.new(Bytes.new(value.size) { |i| value[i] >= 32_u8 && value[i] < 127_u8 ? value[i] : 63_u8 })
+  end
+end
+
+# One answer to a device identification request: more objects follow, from
+# *next_id* on, when *more* says so.
+pub struct IdentificationPage
+  getter objects : Array(DeviceObject)
+  getter more : Bool
+  getter next_id : Int32
+
+  def initialize(@objects : Array(DeviceObject), @more : Bool, @next_id : Int32)
+  end
+end
+
+# The big-endian 16-bit number at *offset*.
+pub def read_u16(bytes : Bytes, offset : Int32) : Int32
+  (bytes[offset].to_i32 << 8) | bytes[offset + 1].to_i32
+end
+
+# Writes *value*'s low 16 bits at *offset*, big-endian.
+pub def write_u16(bytes : Bytes, offset : Int32, value : Int32) : Nil
+  bytes[offset] = ((value >> 8) & 0xFF).to_u8
+  bytes[offset + 1] = (value & 0xFF).to_u8
+end
+
+# Puts the MBAP header before *pdu*.
+pub def frame(transaction_id : Int32, unit_id : Int32, pdu : Bytes) : Bytes
+  adu = Bytes.new(HEADER_SIZE + pdu.size)
+  write_u16(adu, 0, transaction_id)
+  write_u16(adu, 2, 0)
+  write_u16(adu, 4, pdu.size + 1)
+  adu[6] = unit_id.to_u8
+  index = 0
+  while index < pdu.size
+    adu[HEADER_SIZE + index] = pdu[index]
+    index += 1
+  end
+  adu
+end
+
+# Reads an MBAP header. The length is checked here, before anybody
+# allocates or waits for the number of bytes it claims.
+pub def parse_header(bytes : Bytes) : Header | ModbusError
+  return invalid("header is #{bytes.size} bytes, not #{HEADER_SIZE}") if bytes.size < HEADER_SIZE
+  protocol_id = read_u16(bytes, 2)
+  return invalid("protocol id is #{protocol_id}, not 0") if protocol_id != 0
+  length = read_u16(bytes, 4)
+  return invalid("length #{length} is out of range") if length < 2 || length > MAX_PDU + 1
+  Header.new(read_u16(bytes, 0), length - 1, bytes[6].to_i32)
+end
+
+# The CRC-16 of the first *count* bytes, as Modbus counts it.
+pub def crc16(bytes : Bytes, count : Int32) : Int32
+  crc = 0xFFFF
+  index = 0
+  while index < count
+    crc ^= bytes[index].to_i32
+    8.times { crc = (crc & 1) == 1 ? (crc >> 1) ^ 0xA001 : crc >> 1 }
+    index += 1
+  end
+  crc
+end
+
+# Puts *pdu* between the unit id and the checksum.
+pub def rtu_frame(unit_id : Int32, pdu : Bytes) : Bytes
+  adu = Bytes.new(pdu.size + 3)
+  adu[0] = unit_id.to_u8
+  pdu.size.times { |i| adu[1 + i] = pdu[i] }
+  crc = crc16(adu, pdu.size + 1)
+  adu[pdu.size + 1] = (crc & 0xFF).to_u8
+  adu[pdu.size + 2] = (crc >> 8).to_u8
+  adu
+end
+
+# Puts *pdu* into a line of ASCII, its LRC after it.
+pub def ascii_frame(unit_id : Int32, pdu : Bytes) : Bytes
+  digits = "0123456789ABCDEF"
+  line = Bytes.new(pdu.size * 2 + 7)
+  line[0] = 58_u8
+  sum = 0
+  (pdu.size + 2).times do |i|
+    byte = i == 0 ? unit_id : i <= pdu.size ? pdu[i - 1].to_i32 : (0 - sum) & 0xFF
+    sum += byte
+    line[1 + i * 2] = digits.byte_at(byte >> 4)
+    line[2 + i * 2] = digits.byte_at(byte & 15)
+  end
+  line[line.size - 2] = 13_u8
+  line[line.size - 1] = 10_u8
+  line
+end
+
+# The PDU of a response from *unit_id*: *digits* is what was between the
+# colon and the end of the line.
+pub def parse_ascii(digits : Bytes, unit_id : Int32) : Bytes | ModbusError
+  return invalid("ASCII response is #{digits.size} characters") if digits.size < 6 || digits.size % 2 != 0
+  bytes = Bytes.new(digits.size // 2)
+  sum = 0
+  index = 0
+  while index < bytes.size
+    high = hex_digit(digits[index * 2])
+    low = hex_digit(digits[index * 2 + 1])
+    return invalid("ASCII response has a character that is not a digit") if high < 0 || low < 0
+    bytes[index] = (high * 16 + low).to_u8
+    sum += high * 16 + low
+    index += 1
+  end
+  return invalid("checksum does not match") if sum & 0xFF != 0
+  return invalid("unit id is #{bytes[0]}, not #{unit_id}") if bytes[0].to_i32 != unit_id
+  bytes[1, bytes.size - 2]
+end
+
+private def hex_digit(char : UInt8) : Int32
+  code = char.to_i32
+  return code - 48 if code >= 48 && code <= 57
+  return code - 55 if code >= 65 && code <= 70
+  return code - 87 if code >= 97 && code <= 102
+  -1
+end
+
+# RTU says nowhere how long a response is. From the first *filled* bytes of
+# one, this is the least it can be: read until it has that many.
+pub def rtu_response_size(bytes : Bytes, filled : Int32) : Int32 | ModbusError
+  return 5 if filled < 2
+  function = bytes[1].to_i32
+  size = case function
+         when READ_COILS, READ_DISCRETE_INPUTS, READ_HOLDING_REGISTERS, READ_INPUT_REGISTERS
+           filled < 3 ? 5 : 5 + bytes[2].to_i32
+         when WRITE_SINGLE_COIL, WRITE_SINGLE_REGISTER, WRITE_MULTIPLE_COILS, WRITE_MULTIPLE_REGISTERS
+           8
+         when ENCAPSULATED
+           identification_size(bytes, filled)
+         else
+           return invalid("response is for function #{function}") if function < 0x80
+           5
+         end
+  return invalid("response would be #{size} bytes") if size > MAX_PDU + 3
+  size
+end
+
+private def identification_size(bytes : Bytes, filled : Int32) : Int32
+  return 10 if filled < 8
+  offset = 8
+  bytes[7].to_i32.times do
+    return offset + 4 if filled < offset + 2
+    offset += 2 + bytes[offset + 1].to_i32
+  end
+  offset + 2
+end
+
+# The PDU of a whole RTU response from *unit_id*, its checksum checked.
+pub def parse_rtu(adu : Bytes, unit_id : Int32) : Bytes | ModbusError
+  return invalid("RTU response is #{adu.size} bytes") if adu.size < 4
+  crc = adu[adu.size - 2].to_i32 | (adu[adu.size - 1].to_i32 << 8)
+  return invalid("checksum does not match") if crc != crc16(adu, adu.size - 2)
+  return invalid("unit id is #{adu[0]}, not #{unit_id}") if adu[0].to_i32 != unit_id
+  adu[1, adu.size - 3]
+end
+
+# The PDU asking for a device's identification from *object_id* on. *level*
+# is 1 (vendor, product code and revision), 2 (the named ones) or 3 (all).
+pub def identification_request(level : Int32, object_id : Int32) : Bytes | ModbusError
+  return refused("identification level #{level} is not 1 to 3") if level < 1 || level > 3
+  return refused("object id #{object_id} is not 0 to 255") if object_id < 0 || object_id > 255
+  pdu = Bytes.new(4)
+  pdu[0] = ENCAPSULATED.to_u8
+  pdu[1] = DEVICE_IDENTIFICATION.to_u8
+  pdu[2] = level.to_u8
+  pdu[3] = object_id.to_u8
+  pdu
+end
+
+pub def parse_identification(pdu : Bytes) : IdentificationPage | ModbusError
+  check_function(pdu, ENCAPSULATED)!
+  return invalid("identification is #{pdu.size} bytes") if pdu.size < 7
+  return invalid("not a device identification") if pdu[1].to_i32 != DEVICE_IDENTIFICATION
+  objects = [] of DeviceObject
+  offset = 7
+  pdu[6].to_i32.times do
+    return invalid("identification is cut short") if offset + 2 > pdu.size
+    size = pdu[offset + 1].to_i32
+    return invalid("identification is cut short") if offset + 2 + size > pdu.size
+    start = offset + 2
+    objects << DeviceObject.new(pdu[offset].to_i32, Bytes.new(size) { |i| pdu[start + i] })
+    offset = start + size
+  end
+  return invalid("identification has bytes left over") if offset != pdu.size
+  IdentificationPage.new(objects, pdu[4] != 0_u8, pdu[5].to_i32)
+end
+
+# The PDU reading *count* items from *address* with *function* (1 to 4).
+pub def read_request(function : Int32, address : Int32, count : Int32) : Bytes | ModbusError
+  most = case function
+         when READ_COILS, READ_DISCRETE_INPUTS             then MAX_READ_BITS
+         when READ_HOLDING_REGISTERS, READ_INPUT_REGISTERS then MAX_READ_REGISTERS
+         else                                                   return refused("#{function} is not a read function")
+         end
+  check_range(address, count, most)!
+  pdu = Bytes.new(5)
+  pdu[0] = function.to_u8
+  write_u16(pdu, 1, address)
+  write_u16(pdu, 3, count)
+  pdu
+end
+
+pub def write_coil_request(address : Int32, on : Bool) : Bytes | ModbusError
+  check_range(address, 1, 1)!
+  pdu = Bytes.new(5)
+  pdu[0] = WRITE_SINGLE_COIL.to_u8
+  write_u16(pdu, 1, address)
+  write_u16(pdu, 3, on ? 0xFF00 : 0)
+  pdu
+end
+
+pub def write_register_request(address : Int32, value : UInt16) : Bytes | ModbusError
+  check_range(address, 1, 1)!
+  pdu = Bytes.new(5)
+  pdu[0] = WRITE_SINGLE_REGISTER.to_u8
+  write_u16(pdu, 1, address)
+  write_u16(pdu, 3, value.to_i32)
+  pdu
+end
+
+pub def write_coils_request(address : Int32, values : Array(Bool)) : Bytes | ModbusError
+  check_range(address, values.size, MAX_WRITE_BITS)!
+  packed = pack_bits(values)
+  pdu = Bytes.new(6 + packed.size)
+  pdu[0] = WRITE_MULTIPLE_COILS.to_u8
+  write_u16(pdu, 1, address)
+  write_u16(pdu, 3, values.size)
+  pdu[5] = packed.size.to_u8
+  packed.size.times { |i| pdu[6 + i] = packed[i] }
+  pdu
+end
+
+pub def write_registers_request(address : Int32, values : Array(UInt16)) : Bytes | ModbusError
+  check_range(address, values.size, MAX_WRITE_REGISTERS)!
+  pdu = Bytes.new(6 + values.size * 2)
+  pdu[0] = WRITE_MULTIPLE_REGISTERS.to_u8
+  write_u16(pdu, 1, address)
+  write_u16(pdu, 3, values.size)
+  pdu[5] = (values.size * 2).to_u8
+  values.size.times { |i| write_u16(pdu, 6 + i * 2, values[i].to_i32) }
+  pdu
+end
+
+# Checks that *pdu* answers *function*: nil when it does, the device's
+# exception when it refused.
+pub def check_function(pdu : Bytes, function : Int32) : Nil | ModbusError
+  return invalid("empty response") if pdu.size == 0
+  answered = pdu[0].to_i32
+  if answered == (function | 0x80)
+    return invalid("exception response is #{pdu.size} bytes, not 2") if pdu.size != 2
+    return ModbusError.device(pdu[1].to_i32)
+  end
+  return invalid("response is for function #{answered}, not #{function}") if answered != function
+  nil
+end
+
+# The *count* registers in the response to a register read.
+pub def parse_registers(pdu : Bytes, function : Int32, count : Int32) : Array(UInt16) | ModbusError
+  check_payload(pdu, function, count * 2)!
+  Array(UInt16).new(count) { |i| read_u16(pdu, 2 + i * 2).to_u16 }
+end
+
+# The *count* bits in the response to a coil or discrete input read.
+pub def parse_bits(pdu : Bytes, function : Int32, count : Int32) : Array(Bool) | ModbusError
+  check_payload(pdu, function, (count + 7) // 8)!
+  unpack_bits(pdu, 2, count)
+end
+
+# Checks a write's response, which repeats the first five bytes of the
+# request.
+pub def check_echo(pdu : Bytes, request : Bytes) : Nil | ModbusError
+  check_function(pdu, request[0].to_i32)!
+  return invalid("write response is #{pdu.size} bytes, not 5") if pdu.size != 5
+  index = 0
+  while index < 5
+    return invalid("write response does not repeat the request") if pdu[index] != request[index]
+    index += 1
+  end
+  nil
+end
+
+# Bits into bytes, the first in the lowest bit of the first byte.
+pub def pack_bits(values : Array(Bool)) : Bytes
+  packed = Bytes.new((values.size + 7) // 8)
+  values.size.times do |i|
+    packed[i // 8] = (packed[i // 8].to_i32 | (1 << (i % 8))).to_u8 if values[i]
+  end
+  packed
+end
+
+# *count* bits from *bytes*, starting at the byte *offset*.
+pub def unpack_bits(bytes : Bytes, offset : Int32, count : Int32) : Array(Bool)
+  Array(Bool).new(count) { |i| (bytes[offset + i // 8].to_i32 & (1 << (i % 8))) != 0 }
+end
+
+pub def invalid(reason : String) : ModbusError
+  ModbusError.new(ErrorKind::Protocol, "invalid response: #{reason}")
+end
+
+pub def refused(reason : String) : ModbusError
+  ModbusError.new(ErrorKind::InvalidRequest, "invalid request: #{reason}")
+end
+
+private def check_payload(pdu : Bytes, function : Int32, size : Int32) : Nil | ModbusError
+  check_function(pdu, function)!
+  return invalid("no byte count") if pdu.size < 2
+  return invalid("byte count is #{pdu[1]}, not #{size}") if pdu[1].to_i32 != size
+  return invalid("#{pdu.size - 2} bytes of data, not #{size}") if pdu.size - 2 != size
+  nil
+end
+
+private def check_range(address : Int32, count : Int32, most : Int32) : Nil | ModbusError
+  return refused("address #{address} is not 0 to 65535") if address < 0 || address > 65535
+  return refused("count #{count} is not 1 to #{most}") if count < 1 || count > most
+  return refused("#{count} items from #{address} run past 65535") if address + count > 65536
+  nil
+end

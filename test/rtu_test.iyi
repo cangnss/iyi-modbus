@@ -1,0 +1,160 @@
+# RTU and ASCII without a serial line: a made-up stream hands the client bytes in the
+# order a line would. interop/ has a real one, a pseudo-terminal.
+module test/rtu_test
+
+import std/int
+import std/slice::{Bytes, Slice}
+import client::{ModbusClient}
+import protocol::{ErrorKind, Framing, ModbusError, ascii_frame, rtu_frame}
+import serial::{SerialDialer}
+import stream::{ByteStream, Dialer}
+
+# What a line does: `waiting` is on it before anything is asked, and each
+# request is answered with the next of `answers`.
+class Line < Dialer
+  property waiting : Array(UInt8)
+  property answers : Array(Bytes)
+  getter sent : Array(String)
+  property dials : Int32
+
+  def initialize(@answers : Array(Bytes), @waiting : Array(UInt8) = [] of UInt8)
+    @sent = [] of String
+    @dials = 0
+  end
+
+  def name : String
+    "a made-up line"
+  end
+
+  def dial(ms : Int32) : ByteStream | ModbusError | Cancelled
+    @dials += 1
+    LineStream.new(self)
+  end
+end
+
+class LineStream < ByteStream
+  @line : Line
+
+  def initialize(@line : Line)
+  end
+
+  def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
+    return ModbusError.new(ErrorKind::Timeout, "silent") if @line.waiting.empty?
+    buffer[0] = @line.waiting.shift
+    1
+  end
+
+  def write(bytes : Bytes, ms : Int32) : Nil | ModbusError | Cancelled
+    @line.sent << bytes.hexstring
+    # After whatever is still there, as on a line.
+    @line.waiting += @line.answers.shift.to_a unless @line.answers.empty?
+    nil
+  end
+
+  def close : Nil
+  end
+end
+
+def answer(value : UInt16, unit : Int32 = 1) : Bytes
+  pdu = Bytes.new(4)
+  pdu[0] = 3_u8
+  pdu[1] = 2_u8
+  pdu[2] = (value >> 8).to_u8
+  pdu[3] = (value & 0xFF_u16).to_u8
+  rtu_frame(unit, pdu)
+end
+
+def text(line : String) : Bytes
+  Bytes.new(line.bytesize) { |i| line.byte_at(i) }
+end
+
+test "asks and is answered" do
+  line = Line.new([answer(42_u16)])
+  client = ModbusClient.new(line, Framing::Rtu)
+  assert_eq [42_u16], client.read_holding_registers(0, 1).or_panic
+  assert_eq ["010300000001840a"], line.sent
+end
+
+test "forgets what was on the line before it asked" do
+  line = Line.new([answer(42_u16), answer(43_u16)], answer(7_u16).to_a)
+  client = ModbusClient.new(line, Framing::Rtu)
+  assert_eq [42_u16], client.read_holding_registers(0, 1).or_panic
+  # The rest of an answer nobody waited for, between two requests.
+  line.waiting = answer(9_u16).to_a
+  assert_eq [43_u16], client.read_holding_registers(0, 1).or_panic
+  assert_eq 1, line.dials
+end
+
+test "refuses a damaged answer, and one from another device" do
+  damaged = answer(42_u16)
+  damaged[3] = 1_u8
+  line = Line.new([damaged, answer(42_u16, 2), answer(44_u16)])
+  client = ModbusClient.new(line, Framing::Rtu)
+  2.times do
+    error = assert_error(ModbusError) { client.read_holding_registers(0, 1) }
+    assert_eq ErrorKind::Protocol, error.kind
+  end
+  assert_eq [44_u16], client.read_holding_registers(0, 1).or_panic
+  assert_eq 3, line.dials
+end
+
+test "times out on silence and on half an answer" do
+  half = answer(42_u16)[0, 4]
+  client = ModbusClient.new(Line.new([Bytes.new(0), half]), Framing::Rtu, timeout_ms: 50)
+  2.times do
+    error = assert_error(ModbusError) { client.read_holding_registers(0, 1) }
+    assert_eq ErrorKind::Timeout, error.kind
+    assert_includes error.message, "a made-up line"
+  end
+end
+
+test "answers a device's refusal and keeps the line" do
+  refusal = Bytes.new(2)
+  refusal[0] = 0x83_u8
+  refusal[1] = 2_u8
+  line = Line.new([rtu_frame(1, refusal), answer(1_u16)])
+  client = ModbusClient.new(line, Framing::Rtu)
+  assert_eq 2, assert_error(ModbusError) { client.read_holding_registers(0, 1) }.exception_code
+  client.read_holding_registers(0, 1).or_panic
+  assert_eq 1, line.dials
+end
+
+test "refuses the unit ids a serial line keeps for itself" do
+  assert_panics("unit id 0") { ModbusClient.new(Line.new([] of Bytes), Framing::Rtu, unit_id: 0) }
+  assert_panics("unit id 248") { ModbusClient.new(Line.new([] of Bytes), Framing::Rtu, unit_id: 248) }
+end
+
+test "answers an error for a serial line that is not there" do
+  client = ModbusClient.new(SerialDialer.new("/dev/no-such-line"), Framing::Rtu)
+  error = assert_error(ModbusError) { client.read_coils(0, 1) }
+  assert_eq ErrorKind::Connection, error.kind
+  assert_includes error.message, "/dev/no-such-line"
+end
+
+test "refuses serial settings that make no sense" do
+  assert_panics("not a serial line's name") { SerialDialer.new("line") }
+  assert_panics("baud 0") { SerialDialer.new("/dev/x", 0) }
+  assert_panics("data bits 6") { SerialDialer.new("/dev/x", data_bits: 6) }
+  assert_panics("stop bits 3") { SerialDialer.new("/dev/x", stop_bits: 3) }
+end
+
+test "asks and is answered in ASCII" do
+  line = Line.new([text(":010302002AD0\r\n"), text(":010302002ad0\r\n")])
+  client = ModbusClient.new(line, Framing::Ascii)
+  assert_eq [42_u16], client.read_holding_registers(0, 1).or_panic
+  assert_eq [42_u16], client.read_holding_registers(0, 1).or_panic
+  assert_eq [ascii_frame(1, text("\u{3}\0\0\0\u{1}")).hexstring] * 2, line.sent
+end
+
+test "finds an ASCII message after noise and after half of another" do
+  line = Line.new([text("\r\nxx01:0103:010302002AD0\r\n")])
+  assert_eq [42_u16], ModbusClient.new(line, Framing::Ascii).read_holding_registers(0, 1).or_panic
+end
+
+test "refuses ASCII messages that are wrong or never end" do
+  line = Line.new([text(":010302002AD1\r\n"), text(":010302002AD0\rx"), text(":" + "00" * 300 + "\r\n"), text(":010302002AD0")])
+  client = ModbusClient.new(line, Framing::Ascii, timeout_ms: 50)
+  [ErrorKind::Protocol, ErrorKind::Protocol, ErrorKind::Protocol, ErrorKind::Timeout].each do |kind|
+    assert_eq kind, assert_error(ModbusError) { client.read_holding_registers(0, 1) }.kind
+  end
+end

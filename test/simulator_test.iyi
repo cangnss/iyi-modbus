@@ -1,0 +1,136 @@
+# The simulator's answers to requests, byte by byte and without a socket. The
+# good ones are the examples of the specification, chapter 6; the rest are
+# what a broken or hostile client could send.
+module test/simulator_test
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/text
+import simulator::{ModbusSimulator}
+
+def bytes(text : String) : Bytes
+  parts = text.split(" ")
+  Bytes.new(parts.size) { |i| parts[i].to_i(16).to_u8 }
+end
+
+# The answer to the request *text* by a device of *size* items per table.
+def ask(text : String, size : Int32 = 1000) : String
+  device = ModbusSimulator.new(size: size)
+  answer = device.respond(bytes(text)).hexstring
+  device.close
+  answer
+end
+
+test "answers the specification's register reads" do
+  device = ModbusSimulator.new
+  device.holding_registers[107] = 555_u16
+  device.holding_registers[109] = 100_u16
+  device.input_registers[8] = 10_u16
+  assert_eq "0306022b00000064", device.respond(bytes("03 00 6B 00 03")).hexstring
+  assert_eq "0402000a", device.respond(bytes("04 00 08 00 01")).hexstring
+  device.close
+end
+
+test "answers the specification's coil read" do
+  device = ModbusSimulator.new
+  pattern = "1011001111010110101"
+  pattern.size.times { |i| device.coils[19 + i] = pattern[i, 1] == "1" }
+  assert_eq "0103cd6b05", device.respond(bytes("01 00 13 00 13")).hexstring
+  device.close
+end
+
+test "answers the specification's writes and keeps what they wrote" do
+  device = ModbusSimulator.new
+  assert_eq "0500acff00", device.respond(bytes("05 00 AC FF 00")).hexstring
+  assert_eq true, device.coils[172]
+  assert_eq "0600010003", device.respond(bytes("06 00 01 00 03")).hexstring
+  assert_eq 3_u16, device.holding_registers[1]
+  assert_eq "0f0013000a", device.respond(bytes("0F 00 13 00 0A 02 CD 01")).hexstring
+  assert_eq [true, false, true, true, false, false, true, true, true, false, false], Array(Bool).new(11) { |i| device.coils[19 + i] }
+  assert_eq "1000010002", device.respond(bytes("10 00 01 00 02 04 00 0A 01 02")).hexstring
+  assert_eq 10_u16, device.holding_registers[1]
+  assert_eq 258_u16, device.holding_registers[2]
+  device.close
+end
+
+test "refuses functions it does not have" do
+  ["00", "07", "08 00 00", "11", "16 00", "17", "2B", "2B 0D 01 00", "7F", "80", "FF"].each do |request|
+    answer = ask(request)
+    assert_eq "01", answer[2, 2], request
+    assert_eq 4, answer.size, request
+  end
+end
+
+test "answers an empty request rather than ending" do
+  device = ModbusSimulator.new
+  assert_eq "8001", device.respond(Bytes.new(0)).hexstring
+  device.close
+end
+
+test "refuses counts the specification does not allow" do
+  assert_eq "8103", ask("01 00 00 00 00")
+  assert_eq "8103", ask("01 00 00 07 D1")
+  assert_eq "8203", ask("02 00 00 FF FF")
+  assert_eq "8303", ask("03 00 00 00 00")
+  assert_eq "8303", ask("03 00 00 00 7E")
+  assert_eq "8403", ask("04 00 00 FF FF")
+  assert_eq "8f03", ask("0F 00 00 00 00 00")
+  assert_eq "9003", ask("10 00 00 00 00 00")
+end
+
+test "refuses requests cut short or too long" do
+  ["01", "02 00", "03 00 00 00", "04 00 00 00 01 00", "05 00 00 FF", "06 00 00 00 00 00", "0F 00 00 00 01", "0F 00 00 00 08 01", "10 00 00 00 01 02 00", "10 00 00 00 01 02 00 00 00"].each do |request|
+    assert_eq "03", ask(request)[2, 2], request
+  end
+end
+
+test "refuses a byte count that does not match the count" do
+  assert_eq "8f03", ask("0F 00 00 00 08 02 FF FF")
+  assert_eq "8f03", ask("0F 00 00 00 09 01 FF")
+  assert_eq "9003", ask("10 00 00 00 02 02 00 01")
+  assert_eq "9003", ask("10 00 00 00 01 04 00 01 00 02")
+end
+
+test "refuses a coil value that is neither on nor off" do
+  assert_eq "8503", ask("05 00 00 00 01")
+  assert_eq "8503", ask("05 00 00 FF FF")
+end
+
+test "serves the last address and refuses the next" do
+  assert_eq "03020000", ask("03 00 09 00 01", 10)
+  assert_eq "8302", ask("03 00 0A 00 01", 10)
+  assert_eq "8302", ask("03 00 09 00 02", 10)
+  assert_eq "8402", ask("04 FF FF 00 01", 10)
+  assert_eq "8102", ask("01 00 0A 00 01", 10)
+  assert_eq "8202", ask("02 00 05 00 06", 10)
+  assert_eq "8502", ask("05 00 0A FF 00", 10)
+  assert_eq "8602", ask("06 00 0A 00 01", 10)
+  assert_eq "8f02", ask("0F 00 09 00 02 01 03", 10)
+  assert_eq "9002", ask("10 00 09 00 02 04 00 01 00 02", 10)
+  assert_eq "03020000", ask("03 FF FF 00 01", 65536)
+end
+
+test "changes nothing when it refuses a write" do
+  device = ModbusSimulator.new(size: 10)
+  device.respond(bytes("10 00 09 00 02 04 00 01 00 02"))
+  device.respond(bytes("0F 00 09 00 02 01 03"))
+  assert_eq 0_u16, device.holding_registers[9]
+  assert_eq false, device.coils[9]
+  device.close
+end
+
+test "refuses a size it cannot have" do
+  assert_panics("size 0") { ModbusSimulator.new(size: 0) }
+  assert_panics("size 65537") { ModbusSimulator.new(size: 65537) }
+end
+
+test "says what it is, and refuses to say what it does not have" do
+  device = ModbusSimulator.new
+  device.identity = ["AB", "C", "D"]
+  assert_eq "2b0e010200000300024142010143020144", device.respond(bytes("2B 0E 01 00")).hexstring
+  assert_eq "2b0e0102000001020144", device.respond(bytes("2B 0E 01 02")).hexstring
+  assert_eq "ab02", device.respond(bytes("2B 0E 01 03")).hexstring
+  assert_eq "ab03", device.respond(bytes("2B 0E 05 00")).hexstring
+  assert_eq "ab03", device.respond(bytes("2B 0E 01")).hexstring
+  device.close
+end

@@ -1,0 +1,113 @@
+# UDP against a server that loses, doubles and delays its answers.
+module test/udp_test
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/udp::{UdpSocket}
+import client::{ModbusClient}
+import protocol::{ErrorKind, Framing, HEADER_SIZE, ModbusError, frame, parse_header}
+import simulator::{ModbusSimulator}
+import udp::{UdpDialer}
+
+# Answers *count* requests from a device whose register n holds n; the block
+# gets the request's number and its answer, and says which datagrams to send.
+def with_server(count : Int32, retries : Int32, &block : ModbusClient -> _) : Array(Int32)
+  with_server(count, retries, ->(n : Int32, answer : Bytes) { [answer] }) { |client| block.call(client) }
+end
+
+def with_server(count : Int32, retries : Int32, sends : Int32, Bytes -> Array(Bytes), &block : ModbusClient -> _) : Array(Int32)
+  device = ModbusSimulator.new
+  10.times { |i| device.holding_registers[i] = i.to_u16 }
+  server = UdpSocket.bind("127.0.0.1", 0)
+  client = ModbusClient.new(UdpDialer.new("127.0.0.1", server.local_port), Framing::Udp, timeout_ms: 150, retries: retries, allow_writes: true)
+  ids = [] of Int32
+  group do |g|
+    g.spawn(unit: :same) do
+      count.times do |n|
+        data, host, port = server.receive_from.or_panic
+        header = parse_header(data).or_panic
+        ids << header.transaction_id
+        answer = frame(header.transaction_id, header.unit_id, device.respond(data[HEADER_SIZE, header.pdu_size]))
+        sends.call(n, answer).each { |datagram| server.send_to(datagram, host, port) }
+      end
+      0
+    end
+    block.call(client)
+    0
+  end
+  client.close
+  server.close
+  device.close
+  ids
+end
+
+test "reads and writes over UDP" do
+  with_server(3, 0) do |client|
+    assert_eq [3_u16, 4_u16], client.read_holding_registers(3, 2).or_panic
+    client.write_register(3, 99_u16).or_panic
+    assert_eq [99_u16], client.read_holding_registers(3, 1).or_panic
+  end
+end
+
+test "finds a host by name" do
+  with_server(1, 0) do |client|
+    named = ModbusClient.new(UdpDialer.new("localhost", client.dialer.as(UdpDialer).port), Framing::Udp)
+    assert_eq [1_u16], named.read_holding_registers(1, 1).or_panic
+    named.close
+  end
+end
+
+test "reads the largest answer" do
+  with_server(1, 0) do |client|
+    assert_eq 125, client.read_holding_registers(0, 125).or_panic.size
+  end
+end
+
+test "asks again when an answer is lost, under a new number" do
+  ids = with_server(3, 2, ->(n : Int32, answer : Bytes) { n < 2 ? [] of Bytes : [answer] }) do |client|
+    assert_eq [5_u16], client.read_holding_registers(5, 1).or_panic
+  end
+  assert_eq [1, 2, 3], ids
+end
+
+test "does not send a write again when its answer is lost" do
+  ids = with_server(1, 5, ->(n : Int32, answer : Bytes) { [] of Bytes }) do |client|
+    error = assert_error(ModbusError) { client.write_register(1, 1_u16) }
+    assert_eq ErrorKind::Timeout, error.kind
+  end
+  assert_eq 1, ids.size
+end
+
+test "passes over an answer that comes twice" do
+  with_server(3, 0, ->(n : Int32, answer : Bytes) { [answer, answer, answer] }) do |client|
+    3.times { |i| assert_eq [i.to_u16], client.read_holding_registers(i, 1).or_panic }
+  end
+end
+
+test "refuses a datagram that is not a whole message" do
+  with_server(2, 0, ->(n : Int32, answer : Bytes) { [n == 0 ? answer[0, answer.size - 1] : answer[0, 3]] }) do |client|
+    2.times do
+      error = assert_error(ModbusError) { client.read_holding_registers(0, 1) }
+      assert_eq ErrorKind::Protocol, error.kind
+    end
+  end
+end
+
+test "answers an error when the system refuses to send" do
+  # A broadcast address, which a socket must ask for: refused at once, as an
+  # unplugged network is.
+  client = ModbusClient.new(UdpDialer.new("255.255.255.255"), Framing::Udp, timeout_ms: 100)
+  error = assert_error(ModbusError) { client.read_coils(0, 1) }
+  assert_eq ErrorKind::Connection, error.kind
+end
+
+test "times out when nobody listens" do
+  gone = UdpSocket.bind("127.0.0.1", 0)
+  port = gone.local_port
+  gone.close
+  client = ModbusClient.new(UdpDialer.new("127.0.0.1", port), Framing::Udp, timeout_ms: 80)
+  2.times do
+    error = assert_error(ModbusError) { client.read_coils(0, 1) }
+    assert_eq ErrorKind::Timeout, error.kind
+  end
+end

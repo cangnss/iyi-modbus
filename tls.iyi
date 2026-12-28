@@ -1,0 +1,77 @@
+# Modbus over TLS (the "MODBUS/TCP Security" protocol, port 802).
+#
+#     config = TlsConfig.new
+#     config.roots = Certificate.from_pem(File.read("ca.pem")).or_panic
+#     client = ModbusClient.new(TlsDialer.new("plc.example", 802, config))
+#
+# The device's certificate is always checked: its issuer against
+# `config.roots` (the operating system's when nil), its name against the
+# host, and its dates. There is no switch to turn that off. Set
+# `config.identity` for a device that asks the client for a certificate, and
+# `config.min_version = TlsVersion::TLS12` for one that has no TLS 1.3.
+#
+# A module of its own, so that a program without it does not carry TLS.
+module tls
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/text
+import std/tls::{TlsClient, TlsConfig, TlsError}
+import protocol::{ErrorKind, ModbusError}
+import stream::{ByteStream, Dialer}
+
+pub class TlsDialer < Dialer
+  getter host : String
+  getter port : Int32
+  @config : TlsConfig
+
+  def initialize(@host : String, @port : Int32 = 802, @config : TlsConfig = TlsConfig.new)
+    raise "port #{@port} is not 1 to 65535" if @port < 1 || @port > 65535
+  end
+
+  def name : String
+    "#{@host}:#{@port} (TLS)"
+  end
+
+  def dial(ms : Int32) : ByteStream | ModbusError | Cancelled
+    connection = TlsClient.connect(@host, @port, @config, ms)
+    return failed(connection) if connection.is_a?(TlsError)
+    TlsStream.new(connection)
+  end
+end
+
+class TlsStream < ByteStream
+  @connection : TlsClient
+
+  def initialize(@connection : TlsClient)
+  end
+
+  def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
+    @connection.read_timeout_ms = ms
+    got = @connection.read(buffer.size)
+    return failed(got) if got.is_a?(TlsError)
+    index = 0
+    while index < got.bytesize
+      buffer[index] = got.byte_at(index)
+      index += 1
+    end
+    got.bytesize
+  end
+
+  def write(bytes : Bytes, ms : Int32) : Nil | ModbusError | Cancelled
+    @connection.write_timeout_ms = ms
+    sent = @connection.write(bytes.to_a)
+    return failed(sent) if sent.is_a?(TlsError)
+    nil
+  end
+
+  def close : Nil
+    @connection.close unless @connection.closed?
+  end
+end
+
+private def failed(error : TlsError) : ModbusError | Cancelled
+  return Cancelled.new if error.cancelled?
+  kind = error.timed_out? ? ErrorKind::Timeout : ErrorKind::Connection
+  ModbusError.new(kind, error.message)
+end

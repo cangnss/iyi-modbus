@@ -1,0 +1,183 @@
+# The bytes are the examples printed in the MODBUS Application Protocol
+# Specification V1.1b3, chapter 6, not this package's own output.
+module test/protocol_test
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/text
+import protocol::{ErrorKind, ModbusError, check_echo, frame, parse_bits, parse_header, parse_registers, read_request}
+import protocol::{ascii_frame, crc16, identification_request, parse_ascii, parse_identification, parse_rtu, rtu_frame, rtu_response_size}
+import protocol::{write_coil_request, write_coils_request, write_register_request, write_registers_request}
+
+def bytes(text : String) : Bytes
+  parts = text.split(" ")
+  Bytes.new(parts.size) { |i| parts[i].to_i(16).to_u8 }
+end
+
+def set(values : Array(Bool)) : String
+  values.map { |on| on ? "1" : "0" }.join("")
+end
+
+test "builds the specification's read requests" do
+  assert_eq "0100130013", read_request(1, 19, 19).or_panic.hexstring
+  assert_eq "0200c40016", read_request(2, 196, 22).or_panic.hexstring
+  assert_eq "03006b0003", read_request(3, 107, 3).or_panic.hexstring
+  assert_eq "0400080001", read_request(4, 8, 1).or_panic.hexstring
+end
+
+test "builds the specification's write requests" do
+  assert_eq "0500acff00", write_coil_request(172, true).or_panic.hexstring
+  assert_eq "0600010003", write_register_request(1, 3_u16).or_panic.hexstring
+  coils = [true, false, true, true, false, false, true, true, true, false]
+  assert_eq "0f0013000a02cd01", write_coils_request(19, coils).or_panic.hexstring
+  assert_eq "100001000204000a0102", write_registers_request(1, [10_u16, 258_u16]).or_panic.hexstring
+end
+
+test "puts the MBAP header before the PDU" do
+  pdu = read_request(3, 107, 3).or_panic
+  assert_eq "00010000000601" + "03006b0003", frame(1, 1, pdu).hexstring
+  assert_eq "ffff00000006ff" + "03006b0003", frame(65535, 255, pdu).hexstring
+end
+
+test "reads the specification's register responses" do
+  assert_eq [555_u16, 0_u16, 100_u16], parse_registers(bytes("03 06 02 2B 00 00 00 64"), 3, 3).or_panic
+  assert_eq [10_u16], parse_registers(bytes("04 02 00 0A"), 4, 1).or_panic
+end
+
+test "reads the specification's bit responses" do
+  # Coils 20 to 38: CD, 6B and 05, each lowest bit first.
+  assert_eq "1011001111010110101", set(parse_bits(bytes("01 03 CD 6B 05"), 1, 19).or_panic)
+  assert_eq "0011010111011011101011", set(parse_bits(bytes("02 03 AC DB 35"), 2, 22).or_panic)
+end
+
+test "answers a device's exception with its code" do
+  error = assert_error(ModbusError) { parse_registers(bytes("83 02"), 3, 1) }
+  assert_eq ErrorKind::Device, error.kind
+  assert_eq 2, error.exception_code
+  assert_includes error.message, "illegal data address"
+end
+
+test "refuses responses that do not fit the request" do
+  ["03 04 00 01 00 02", "03 02 00", "03 02 00 01 00", "04 02 00 01", "03", "83", "83 02 00"].each do |text|
+    error = assert_error(ModbusError, text) { parse_registers(bytes(text), 3, 1) }
+    assert_eq ErrorKind::Protocol, error.kind, text
+  end
+  error = assert_error(ModbusError) { parse_registers(Bytes.new(0), 3, 1) }
+  assert_eq ErrorKind::Protocol, error.kind
+end
+
+test "refuses a write response that names something else" do
+  request = write_register_request(1, 3_u16).or_panic
+  assert_nil check_echo(bytes("06 00 01 00 03"), request)
+  assert_error(ModbusError) { check_echo(bytes("06 00 02 00 03"), request) }
+  assert_error(ModbusError) { check_echo(bytes("06 00 01 00"), request) }
+end
+
+test "refuses headers that are not Modbus" do
+  assert_eq 5, parse_header(bytes("00 01 00 00 00 06 01")).or_panic.pdu_size
+  ["00 01 00 01 00 06 01", "00 01 00 00 00 01 01", "00 01 00 00 00 FF 01", "00 01 00 00 FF FF 01", "00 01 00"].each do |text|
+    assert_error(ModbusError, text) { parse_header(bytes(text)) }
+  end
+end
+
+test "refuses requests past the limits, and allows the limits" do
+  assert_ok { read_request(3, 0, 125) }
+  assert_ok { read_request(1, 0, 2000) }
+  assert_ok { read_request(3, 65535, 1) }
+  assert_error(ModbusError) { read_request(3, 0, 126) }
+  assert_error(ModbusError) { read_request(1, 0, 2001) }
+  assert_error(ModbusError) { read_request(3, 0, 0) }
+  assert_error(ModbusError) { read_request(3, -1, 1) }
+  assert_error(ModbusError) { read_request(3, 65535, 2) }
+  assert_error(ModbusError) { read_request(6, 0, 1) }
+  assert_ok { write_registers_request(0, Array(UInt16).new(123) { |_| 0_u16 }) }
+  assert_error(ModbusError) { write_registers_request(0, Array(UInt16).new(124) { |_| 0_u16 }) }
+  assert_error(ModbusError) { write_registers_request(0, [] of UInt16) }
+end
+
+test "counts the checksum as published" do
+  # "123456789" is 0x4B37 in every catalogue of CRCs (CRC-16/MODBUS).
+  assert_eq 0x4B37, crc16(bytes("31 32 33 34 35 36 37 38 39"), 9)
+end
+
+test "frames an RTU request, checksum low byte first" do
+  # The usual textbook request: ten holding registers from 0 of unit 1.
+  assert_eq "01030000000ac5cd", rtu_frame(1, read_request(3, 0, 10).or_panic).hexstring
+end
+
+test "takes an RTU response apart, and refuses a damaged one" do
+  good = rtu_frame(1, bytes("03 02 00 2A"))
+  assert_eq "0302002a", parse_rtu(good, 1).or_panic.hexstring
+  assert_includes assert_error(ModbusError) { parse_rtu(good, 2) }.message, "unit id"
+  good.size.times do |i|
+    8.times do |bit|
+      bad = Bytes.new(good.size) { |j| j == i ? (good[j].to_i32 ^ (1 << bit)).to_u8 : good[j] }
+      assert_error(ModbusError) { parse_rtu(bad, 1) }
+    end
+  end
+  assert_error(ModbusError) { parse_rtu(bytes("01 03 00"), 1) }
+end
+
+test "knows how long an RTU response is from its start" do
+  identity = rtu_frame(1, bytes("2B 0E 01 01 00 00 02 00 03 61 62 63 01 01 64"))
+  [rtu_frame(1, bytes("03 06 02 2B 00 00 00 64")), rtu_frame(1, bytes("01 01 05")), rtu_frame(1, bytes("83 02")), rtu_frame(1, bytes("06 00 01 00 03")), rtu_frame(1, bytes("10 00 01 00 02")), identity].each do |whole|
+    filled = 0
+    while filled < whole.size
+      needed = rtu_response_size(whole, filled).or_panic
+      assert needed > filled && needed <= whole.size, "#{whole.hexstring} at #{filled} said #{needed}"
+      filled = needed
+    end
+    assert_eq whole.size, rtu_response_size(whole, filled).or_panic
+  end
+  assert_error(ModbusError) { rtu_response_size(bytes("01 07 00"), 3) }
+  assert_error(ModbusError) { rtu_response_size(bytes("01 03 FF"), 3) }
+end
+
+test "asks for and reads a device identification" do
+  assert_eq "2b0e0100", identification_request(1, 0).or_panic.hexstring
+  # The specification's example: company, product code and revision.
+  text = "2B 0E 01 01 00 00 03 " +
+         "00 16 43 6F 6D 70 61 6E 79 20 69 64 65 6E 74 69 66 69 63 61 74 69 6F 6E " +
+         "01 02 41 42 02 05 56 32 2E 31 31"
+  page = parse_identification(bytes(text)).or_panic
+  assert_eq ["Company identification", "AB", "V2.11"], page.objects.map { |object| object.text }
+  assert_eq "vendor", page.objects[0].name
+  assert_eq false, page.more
+  assert_error(ModbusError) { identification_request(0, 0) }
+  assert_error(ModbusError) { identification_request(4, 0) }
+end
+
+test "refuses an identification cut short" do
+  ["2B 0E 01 01 00 00", "2B 0E 01 01 00 00 01", "2B 0E 01 01 00 00 01 00 05 41", "2B 0D 01 01 00 00 00", "2B 0E 01 01 00 00 00 41"].each do |text|
+    assert_error(ModbusError, text) { parse_identification(bytes(text)) }
+  end
+end
+
+test "shows no control characters from a device" do
+  page = parse_identification(bytes("2B 0E 03 83 00 00 01 80 04 1B 5B 41 FF")).or_panic
+  assert_eq "?[A?", page.objects[0].text
+  assert_nil page.objects[0].name
+end
+
+test "frames an ASCII request" do
+  # The LRC is what brings the sum of the bytes to 256: 01 + 03 + 01 = 05, FB.
+  assert_eq ":010300000001FB\r\n", String.new(ascii_frame(1, read_request(3, 0, 1).or_panic))
+  assert_eq ":F7030013000AE9\r\n", String.new(ascii_frame(247, read_request(3, 19, 10).or_panic))
+end
+
+test "takes an ASCII response apart, and refuses a damaged one" do
+  # 01 + 03 + 02 + 2A = 30, whose complement is D0.
+  good = "010302002AD0"
+  digits = Bytes.new(good.bytesize) { |i| good.byte_at(i) }
+  assert_eq "0302002a", parse_ascii(digits, 1).or_panic.hexstring
+  assert_includes assert_error(ModbusError) { parse_ascii(digits, 2) }.message, "unit id"
+  digits.size.times do |i|
+    ["0", "1", "7", "F", "G", " "].each do |other|
+      next if other.byte_at(0) == digits[i]
+      bad = Bytes.new(digits.size) { |j| j == i ? other.byte_at(0) : digits[j] }
+      assert_error(ModbusError) { parse_ascii(bad, 1) }
+    end
+  end
+  assert_error(ModbusError) { parse_ascii(digits[0, 11], 1) }
+  assert_error(ModbusError) { parse_ascii(digits[0, 4], 1) }
+end

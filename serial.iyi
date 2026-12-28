@@ -1,0 +1,237 @@
+# Modbus RTU and ASCII over a serial line: an RS-485 or RS-232 adapter on
+# Linux (`/dev/ttyUSB0`), macOS (`/dev/cu.usbserial-...`; not the `tty.` name,
+# which waits for a carrier) or Windows (`COM3`).
+#
+#     line = SerialDialer.new("/dev/ttyUSB0", 9600)
+#     client = ModbusClient.new(line, Framing::Rtu, unit_id: 1)
+#
+# ASCII lines usually have 7 data bits and even parity:
+#
+#     line = SerialDialer.new("/dev/ttyUSB0", 9600, Parity::Even, data_bits: 7)
+#     client = ModbusClient.new(line, Framing::Ascii, unit_id: 1)
+#
+# Devices on one RS-485 bus share it, and only one may be asked at a time:
+# use one client after another, never two at once.
+@[Unsafe("on Windows the line is opened, set up and read through kernel32")]
+module serial
+
+import std/file::{File, FileIO, IOError}
+import std/int
+import std/process::{Process, ProcessError}
+import std/slice::{Bytes, Slice}
+import std/text
+import std/time::{Time}
+import protocol::{ErrorKind, ModbusError}
+import stream::{ByteStream, Dialer}
+
+{% if flag?(:win32) %}
+  @[Link("kernel32")]
+  lib LibSerial
+    fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*,
+                    disposition : Int32, flags : Int32, template : Void*) : Void*
+    fun CloseHandle(handle : Void*) : Int32
+    fun GetLastError : Int32
+    fun GetCommState(handle : Void*, dcb : Void*) : Int32
+    fun SetCommState(handle : Void*, dcb : Void*) : Int32
+    fun SetCommTimeouts(handle : Void*, timeouts : Void*) : Int32
+    fun ReadFile(handle : Void*, buffer : Void*, count : Int32, read : Int32*, overlapped : Void*) : Int32
+    fun WriteFile(handle : Void*, buffer : Void*, count : Int32, written : Int32*, overlapped : Void*) : Int32
+  end
+{% end %}
+
+pub enum Parity
+  None
+  Even
+  Odd
+end
+
+pub class SerialDialer < Dialer
+  getter path : String
+  getter baud : Int32
+  getter parity : Parity
+  getter stop_bits : Int32
+  getter data_bits : Int32
+
+  def initialize(@path : String, @baud : Int32 = 9600, @parity : Parity = Parity::None, @stop_bits : Int32 = 1, @data_bits : Int32 = 8)
+    raise "#{@path} is not a serial line's name, such as #{SerialDialer.example}" unless SerialDialer.name?(@path)
+    raise "baud #{@baud} is not positive" if @baud < 1
+    raise "stop bits #{@stop_bits} is not 1 or 2" if @stop_bits < 1 || @stop_bits > 2
+    raise "data bits #{@data_bits} is not 7 or 8" if @data_bits < 7 || @data_bits > 8
+  end
+
+  # Whether *path* has the form of a serial line's name on this system.
+  def self.name?(path : String) : Bool
+    {% if flag?(:win32) %}
+      number = path.upcase.starts_with?("COM") ? path[3, path.size - 3].to_i? : nil
+      number.is_a?(Int32) && number > 0
+    {% else %}
+      path.starts_with?("/")
+    {% end %}
+  end
+
+  def self.example : String
+    {% if flag?(:win32) %} "COM3" {% elsif flag?(:darwin) %} "/dev/cu.usbserial-1" {% else %} "/dev/ttyUSB0" {% end %}
+  end
+
+  def name : String
+    @path
+  end
+
+  private def refuse(reason : String) : ModbusError
+    ModbusError.new(ErrorKind::Connection, "cannot set up #{@path}: #{reason}")
+  end
+
+  {% if flag?(:win32) %}
+    def dial(ms : Int32) : ByteStream | ModbusError | Cancelled
+      # `\\.\` is what makes COM10 and up a device rather than a file.
+      full = "\\\\.\\" + @path
+      wide = Pointer(UInt16).malloc((full.bytesize + 1).to_u64)
+      full.bytesize.times { |i| wide[i] = full.byte_at(i).to_u16 }
+      # Read and write, shared with nobody, only if it is there.
+      handle = LibSerial.CreateFileW(wide, -1073741824, 0, Pointer(Void).new(0_u64), 3, 0, Pointer(Void).new(0_u64))
+      if handle.address == 18446744073709551615_u64
+        code = LibSerial.GetLastError
+        return refuse(code == 2 ? "there is no such line" : code == 5 ? "it is in use, or not allowed" : "Windows error #{code}")
+      end
+      # A DCB: 28 bytes, of which its own size, the speed, a word of flags,
+      # and the data bits, parity and stop bits matter here.
+      dcb = Pointer(UInt8).malloc(28_u64)
+      words = dcb.as(Pointer(UInt32))
+      words[0] = 28_u32
+      if LibSerial.GetCommState(handle, dcb.as(Void*)) != 0
+        words[1] = @baud.to_u32
+        # Binary, DTR and RTS on, no flow control and no replaced bytes;
+        # with parity checked when there is one.
+        words[2] = 0x1011_u32 | (@parity == Parity::None ? 0_u32 : 2_u32)
+        dcb[18] = @data_bits.to_u8
+        dcb[19] = @parity == Parity::None ? 0_u8 : @parity == Parity::Odd ? 1_u8 : 2_u8
+        dcb[20] = @stop_bits == 2 ? 2_u8 : 0_u8
+        return SerialStream.new(handle, @path) if LibSerial.SetCommState(handle, dcb.as(Void*)) != 0
+      end
+      code = LibSerial.GetLastError
+      LibSerial.CloseHandle(handle)
+      refuse("Windows error #{code}")
+    end
+  {% else %}
+    # Set up before it is opened, so that opening does not wait for a
+    # carrier, and after, since macOS forgets the settings of a line nobody
+    # holds open.
+    def dial(ms : Int32) : ByteStream | ModbusError | Cancelled
+      configure!
+      # Not "w": that would create a file where an adapter was unplugged. One
+      # byte of buffer, so none is held here while `read` waits for the line.
+      line = File.open?(@path, "r+", 1)
+      return refuse(line.message) if line.is_a?(IOError)
+      result = configure
+      unless result.nil?
+        line.close?
+        return result
+      end
+      SerialStream.new(line, @path)
+    end
+
+    private def configure : Nil | ModbusError | Cancelled
+      flag = {% if flag?(:darwin) %} "-f" {% else %} "-F" {% end %}
+      settings = [flag, @path, "raw", "-echo", @baud.to_s, "cs#{@data_bits}", "clocal", "cread", "-crtscts"]
+      case @parity
+      in Parity::None then settings << "-parenb"
+      in Parity::Even then settings << "parenb" << "-parodd"
+      in Parity::Odd  then settings << "parenb" << "parodd"
+      end
+      settings << (@stop_bits == 2 ? "cstopb" : "-cstopb")
+      done = Process.run("stty", settings)
+      return done if done.is_a?(Cancelled)
+      return refuse(done.message) if done.is_a?(ProcessError)
+      return refuse(done.stderr.strip) unless done.success?
+      nil
+    end
+  {% end %}
+end
+
+{% if flag?(:win32) %}
+  class SerialStream < ByteStream
+    @handle : Void*
+    @path : String
+    @open : Bool
+
+    def initialize(@handle : Void*, @path : String)
+      @open = true
+    end
+
+    # Windows cannot park a task on a serial line, only hold the thread, so
+    # it is held 10 ms at a time and the other tasks run in between.
+    def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
+      deadline = Time.monotonic.total_milliseconds + ms
+      while true
+        left = (deadline - Time.monotonic.total_milliseconds).to_i32
+        return ModbusError.new(ErrorKind::Timeout, "#{@path} is silent") if left < 1
+        # What there is at once, or the first byte within the time.
+        time_out(left < 10 ? left : 10, 0)!
+        got = 0
+        return failed("read") if LibSerial.ReadFile(@handle, buffer.to_unsafe.as(Void*), buffer.size, pointerof(got), Pointer(Void).new(0_u64)) == 0
+        return got if got > 0
+        slept = sleep(1)
+        return slept if slept.is_a?(Cancelled)
+      end
+    end
+
+    def write(bytes : Bytes, ms : Int32) : Nil | ModbusError | Cancelled
+      time_out(1, ms)!
+      sent = 0
+      return failed("write") if LibSerial.WriteFile(@handle, bytes.to_unsafe.as(Void*), bytes.size, pointerof(sent), Pointer(Void).new(0_u64)) == 0
+      return ModbusError.new(ErrorKind::Timeout, "#{@path} took #{sent} of #{bytes.size} bytes") if sent != bytes.size
+      nil
+    end
+
+    def close : Nil
+      LibSerial.CloseHandle(@handle) if @open
+      @open = false
+    end
+
+    # COMMTIMEOUTS: read interval, multiplier and constant, then write
+    # multiplier and constant. The largest number in the first two asks for
+    # the reading described above.
+    private def time_out(read_ms : Int32, write_ms : Int32) : Nil | ModbusError
+      times = Pointer(UInt32).malloc(5_u64)
+      times[0] = 0xFFFFFFFF_u32
+      times[1] = 0xFFFFFFFF_u32
+      times[2] = read_ms.to_u32
+      times[3] = 0_u32
+      times[4] = write_ms.to_u32
+      return failed("set the timeouts of") if LibSerial.SetCommTimeouts(@handle, times.as(Void*)) == 0
+      nil
+    end
+
+    private def failed(what : String) : ModbusError
+      ModbusError.new(ErrorKind::Connection, "cannot #{what} #{@path}: Windows error #{LibSerial.GetLastError}")
+    end
+  end
+{% else %}
+  class SerialStream < ByteStream
+    @line : FileIO
+    @path : String
+
+    def initialize(@line : FileIO, @path : String)
+    end
+
+    def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
+      ready = wait_readable(@line.fd, ms)
+      return ready if ready.is_a?(Cancelled)
+      return ModbusError.new(ErrorKind::Timeout, "#{@path} is silent") unless ready
+      got = @line.read_bytes(1)
+      return 0 if got.bytesize == 0
+      buffer[0] = got.byte_at(0)
+      1
+    end
+
+    def write(bytes : Bytes, ms : Int32) : Nil | ModbusError | Cancelled
+      refused = @line.write?(String.new(bytes)) || @line.flush?
+      return ModbusError.new(ErrorKind::Connection, refused.message) if refused.is_a?(IOError)
+      nil
+    end
+
+    def close : Nil
+      @line.close? unless @line.closed?
+    end
+  end
+{% end %}

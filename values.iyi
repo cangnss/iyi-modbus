@@ -1,0 +1,217 @@
+# Numbers wider than one register, signed ones, and text.
+#
+# Modbus defines only 16-bit registers, so how a wider value is split over
+# several is the device maker's choice. Read the device's manual, and
+# compare one value with the device's own display before trusting the rest.
+#
+# `to_...` reads values from registers; `from_...` makes the registers to
+# write, for `ModbusClient#write_registers`. A wide value goes out in one
+# request, so a device never sees half of a new one.
+module values
+
+import std/int
+import std/float
+import std/slice::{Bytes, Slice}
+import std/text
+import protocol::{ModbusError, refused}
+
+# Which register of a wide number comes first, and whether each register's
+# two bytes are swapped. The letters are the bytes of a 32-bit number as they
+# arrive, `A` the most significant; 64-bit ones go the same way over four
+# registers.
+pub enum WordOrder
+  # High register first: the most common.
+  ABCD
+  # Low register first.
+  CDAB
+  # High register first, bytes swapped.
+  BADC
+  # Low register first, bytes swapped.
+  DCBA
+end
+
+# The register at *index* as a signed number.
+pub def to_int16(registers : Array(UInt16), index : Int32 = 0) : Int16 | ModbusError
+  check(registers, index, 1)!
+  registers[index].unsafe_to_i16
+end
+
+# The two registers at *index* as one unsigned number.
+pub def to_uint32(registers : Array(UInt16), index : Int32 = 0, order : WordOrder = WordOrder::ABCD) : UInt32 | ModbusError
+  join(registers, index, 2, order)!.to_u32
+end
+
+# The two registers at *index* as one signed number.
+pub def to_int32(registers : Array(UInt16), index : Int32 = 0, order : WordOrder = WordOrder::ABCD) : Int32 | ModbusError
+  to_uint32(registers, index, order)!.unsafe_to_i32
+end
+
+# The four registers at *index* as one unsigned number.
+pub def to_uint64(registers : Array(UInt16), index : Int32 = 0, order : WordOrder = WordOrder::ABCD) : UInt64 | ModbusError
+  join(registers, index, 4, order)
+end
+
+# The four registers at *index* as one signed number.
+pub def to_int64(registers : Array(UInt16), index : Int32 = 0, order : WordOrder = WordOrder::ABCD) : Int64 | ModbusError
+  to_uint64(registers, index, order)!.unsafe_to_i64
+end
+
+# The two registers at *index* as an IEEE 754 single.
+pub def to_float32(registers : Array(UInt16), index : Int32 = 0, order : WordOrder = WordOrder::ABCD) : Float32 | ModbusError
+  bits = join(registers, index, 2, order)!
+  # A Float64 holds every single exactly, so nothing is rounded here.
+  float(bits >> 31, (bits >> 23) & 0xFF_u64, bits & 0x7FFFFF_u64, 255, 23, 150).to_f32
+end
+
+# The four registers at *index* as an IEEE 754 double.
+pub def to_float64(registers : Array(UInt16), index : Int32 = 0, order : WordOrder = WordOrder::ABCD) : Float64 | ModbusError
+  bits = join(registers, index, 4, order)!
+  float(bits >> 63, (bits >> 52) & 0x7FF_u64, bits & 0xFFFFFFFFFFFFF_u64, 2047, 52, 1075)
+end
+
+# The *count* registers at *index* as ASCII text, two characters each, up to
+# the first zero byte and without the spaces after it. *swapped* is for
+# devices that put the second character first. Anything unprintable is an
+# error: those registers do not hold text.
+pub def to_text(registers : Array(UInt16), index : Int32, count : Int32, *, swapped : Bool = false) : String | ModbusError
+  return refused("text of #{count} registers") if count < 1
+  check(registers, index, count)!
+  bytes = [] of UInt8
+  (count * 2).times do |i|
+    register = registers[index + i // 2].to_i32
+    high = (i % 2 == 0) != swapped
+    byte = (high ? register >> 8 : register & 0xFF).to_u8
+    break if byte == 0_u8
+    if byte < 32_u8 || byte > 126_u8
+      return refused("register #{index + i // 2} of those read holds #{byte}, which is not ASCII text")
+    end
+    bytes << byte
+  end
+  String.new(bytes).rstrip
+end
+
+pub def from_int16(value : Int16) : Array(UInt16)
+  [value.unsafe_to_u16]
+end
+
+pub def from_uint32(value : UInt32, order : WordOrder = WordOrder::ABCD) : Array(UInt16)
+  split(value.to_u64, 2, order)
+end
+
+pub def from_int32(value : Int32, order : WordOrder = WordOrder::ABCD) : Array(UInt16)
+  from_uint32(value.unsafe_to_u32, order)
+end
+
+pub def from_uint64(value : UInt64, order : WordOrder = WordOrder::ABCD) : Array(UInt16)
+  split(value, 4, order)
+end
+
+pub def from_int64(value : Int64, order : WordOrder = WordOrder::ABCD) : Array(UInt16)
+  from_uint64(value.unsafe_to_u64, order)
+end
+
+pub def from_float32(value : Float32, order : WordOrder = WordOrder::ABCD) : Array(UInt16)
+  split(float_bits(value.to_f64, 31, 23, 255), 2, order)
+end
+
+pub def from_float64(value : Float64, order : WordOrder = WordOrder::ABCD) : Array(UInt16)
+  split(float_bits(value, 63, 52, 2047), 4, order)
+end
+
+# *text* in *count* registers, two characters each, with zero bytes after it.
+# Text that does not fit, or is not printable ASCII, is an error.
+pub def from_text(text : String, count : Int32, *, swapped : Bool = false) : Array(UInt16) | ModbusError
+  return refused("text of #{count} registers") if count < 1
+  size = text.bytesize
+  return refused("#{size} characters do not fit in #{count} registers") if size > count * 2
+  size.times do |i|
+    byte = text.byte_at(i)
+    return refused("text holds #{byte}, which is not printable ASCII") if byte < 32_u8 || byte > 126_u8
+  end
+  Array(UInt16).new(count) do |i|
+    first = i * 2 < size ? text.byte_at(i * 2).to_i32 : 0
+    second = i * 2 + 1 < size ? text.byte_at(i * 2 + 1).to_i32 : 0
+    (swapped ? second * 256 + first : first * 256 + second).to_u16
+  end
+end
+
+# The IEEE 754 bits of *value*, by arithmetic: the sign is bit *top*, the
+# fraction *width* bits. *value* must be one the format holds exactly.
+private def float_bits(value : Float64, top : Int32, width : Int32, special : Int32) : UInt64
+  hidden = 1_u64 << width
+  return (special.to_u64 << width) | (hidden >> 1) if value != value
+  negative = value < 0.0 || (value == 0.0 && 1.0 / value < 0.0)
+  sign = negative ? 1_u64 << top : 0_u64
+  size = negative ? -value : value
+  return sign if size == 0.0
+  return sign | (special.to_u64 << width) if size == 1.0 / 0.0
+  # size = fraction * 2 ** (exponent - bias), the hidden bit in fraction.
+  exponent = special // 2 + width
+  while size >= (hidden << 1).to_f64
+    size /= 2.0
+    exponent += 1
+  end
+  while size < hidden.to_f64 && exponent > 1
+    size *= 2.0
+    exponent -= 1
+  end
+  fraction = size.to_u64
+  return sign | fraction if fraction < hidden
+  sign | (exponent.to_u64 << width) | (fraction - hidden)
+end
+
+private def split(number : UInt64, count : Int32, order : WordOrder) : Array(UInt16)
+  low_first = order == WordOrder::CDAB || order == WordOrder::DCBA
+  swapped = order == WordOrder::BADC || order == WordOrder::DCBA
+  Array(UInt16).new(count) do |i|
+    place = low_first ? i : count - 1 - i
+    word = (number >> (place * 16)) & 0xFFFF_u64
+    word = ((word & 0xFF_u64) << 8) | (word >> 8) if swapped
+    word.to_u16
+  end
+end
+
+# The number with these IEEE 754 fields, by arithmetic.
+private def float(sign_bit : UInt64, exponent_bits : UInt64, fraction_bits : UInt64, special : Int32, width : Int32, bias : Int32) : Float64
+  sign = sign_bit == 1_u64 ? -1.0 : 1.0
+  exponent = exponent_bits.to_i32
+  fraction = fraction_bits.to_f64
+  if exponent == special
+    return fraction == 0.0 ? sign / 0.0 : 0.0 / 0.0
+  end
+  if exponent == 0
+    exponent = 1
+  else
+    fraction += (1_u64 << width).to_f64
+  end
+  power = exponent - bias
+  while power > 0
+    fraction *= 2.0
+    power -= 1
+  end
+  while power < 0
+    fraction /= 2.0
+    power += 1
+  end
+  sign * fraction
+end
+
+private def join(registers : Array(UInt16), index : Int32, count : Int32, order : WordOrder) : UInt64 | ModbusError
+  check(registers, index, count)!
+  low_first = order == WordOrder::CDAB || order == WordOrder::DCBA
+  swapped = order == WordOrder::BADC || order == WordOrder::DCBA
+  number = 0_u64
+  count.times do |i|
+    word = registers[low_first ? index + count - 1 - i : index + i].to_u64
+    word = ((word & 0xFF_u64) << 8) | (word >> 8) if swapped
+    number = (number << 16) | word
+  end
+  number
+end
+
+private def check(registers : Array(UInt16), index : Int32, needed : Int32) : Nil | ModbusError
+  if index < 0 || index > registers.size - needed
+    return refused("#{needed} registers at #{index} are not in the #{registers.size} read")
+  end
+  nil
+end

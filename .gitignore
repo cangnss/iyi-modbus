@@ -1,0 +1,7 @@
+/bin/
+/build/
+.DS_Store
+__pycache__/
+/modbus
+/load
+go.sum
