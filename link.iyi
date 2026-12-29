@@ -1,0 +1,287 @@
+# One connection, and the requests that wait on it for their answers.
+#
+# Over TCP, TLS and UDP every message has a number, so several requests can
+# be on their way at once and their answers may come in any order. There is no
+# task here that reads: whoever waits first reads for everybody, hands each
+# answer to the one who asked, and passes the reading on when it leaves.
+#
+# One that gives up - its time ran out, its task was cancelled - does not take
+# the others with it. The link is retired: it takes nothing new, the others
+# get their answers, and the last one closes it.
+module link
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/time::{Time}
+import protocol::{ErrorKind, HEADER_SIZE, Header, ModbusError, invalid, parse_header}
+import stream::{ByteStream}
+
+# A request on its way.
+pub class Waiting
+  getter id : Int32
+  getter unit : Int32
+  # When its time is up, in milliseconds of the monotonic clock.
+  getter deadline : Float64
+  property answer : Bytes | ModbusError | Nil
+  # Rung when the answer is there, or when it is this one's turn to read.
+  # There only while it waits for another's reading. Closing it is the
+  # ringing: a task that was cancelled, and still has to pass the reading on,
+  # can close a channel but not send on one.
+  @bell : Channel(Bool)?
+
+  def initialize(@id : Int32, @unit : Int32, @deadline : Float64)
+    @answer = nil
+    @bell = nil
+  end
+
+  def waits? : Bool
+    !@bell.nil?
+  end
+
+  def ring : Nil
+    if (bell = @bell)
+      @bell = nil
+      bell.close
+    end
+  end
+
+  # Until it is rung, or *ms* are over.
+  def listen(ms : Int32) : Nil | Cancelled
+    bell = Channel(Bool).new
+    @bell = bell
+    cancelled = false
+    select
+    when rung = bell.receive
+      cancelled = rung.is_a?(Cancelled)
+    when timeout(ms)
+      nil
+    end
+    @bell = nil
+    cancelled ? Cancelled.new : nil
+  end
+end
+
+pub class ModbusLink
+  getter stream : ByteStream
+  # Whether it is taking a message: another cut into it would garble both.
+  @writing : Bool
+  # Whether it takes no more requests.
+  @retired : Bool
+  @closed : Bool
+  @datagrams : Bool
+  @pending : Hash(Int32, Waiting)
+  # The ids of those that gave up, whose answers may still come.
+  @abandoned : Array(Int32)
+  @reading : Bool
+  @buffer : Bytes
+  @filled : Int32
+
+  # With *datagrams*, each read is one message, and one nobody waits for is
+  # passed over: over UDP answers come late and twice.
+  def initialize(@stream : ByteStream, @datagrams : Bool = false)
+    @writing = false
+    @retired = false
+    @closed = false
+    @pending = {} of Int32 => Waiting
+    @abandoned = [] of Int32
+    @reading = false
+    @buffer = Bytes.new(1024)
+    @filled = 0
+  end
+
+  def writing? : Bool
+    @writing
+  end
+
+  def retired? : Bool
+    @retired
+  end
+
+  def closed? : Bool
+    @closed
+  end
+
+  # Whether an answer with this id may still come.
+  def knows?(id : Int32) : Bool
+    @pending.has_key?(id) || @abandoned.includes?(id)
+  end
+
+  # Sends *message*, whose answer is to have the id *id*.
+  def post(message : Bytes, id : Int32, unit : Int32, deadline : Float64, ms : Int32) : Waiting | ModbusError | Cancelled
+    waiting = Waiting.new(id, unit, deadline)
+    @pending[id] = waiting
+    @writing = true
+    sent = @stream.write(message, ms)
+    @writing = false
+    # The link may have been lost, or closed, meanwhile.
+    return waiting if @closed || sent.nil?
+    # Part of it may have gone out, so nothing after it would make sense.
+    @pending.delete(id)
+    if sent.is_a?(ModbusError)
+      fail(sent)
+    else
+      fail(ModbusError.new(ErrorKind::Connection, "the connection was given up when a request on it was cancelled"))
+    end
+    sent
+  end
+
+  # The answer to *waiting*, nil when its time ran out first. *trace* is
+  # called with every message that comes meanwhile.
+  def await(waiting : Waiting, trace : Proc(Bytes, Nil)?) : Bytes | ModbusError | Cancelled | Nil
+    while true
+      answer = waiting.answer
+      unless answer.nil?
+        pass_on
+        return answer
+      end
+      left = (waiting.deadline - Time.monotonic.total_milliseconds).to_i32
+      if left < 1
+        give_up(waiting, trace)
+        return nil
+      end
+      if @reading
+        waited = waiting.listen(left)
+      else
+        @reading = true
+        waited = read(left, trace)
+        @reading = false
+      end
+      if waited.is_a?(Cancelled) && waiting.answer.nil?
+        give_up(waiting, trace)
+        return waited
+      end
+    end
+  end
+
+  # Takes no more requests, and closes once nobody waits.
+  def retire : Nil
+    @retired = true
+    close if @pending.empty?
+  end
+
+  # Closes it at once; whoever waits gets *error*.
+  def fail(error : ModbusError) : Nil
+    return if @closed
+    waiting = @pending.values
+    @pending.clear
+    close
+    waiting.each do |one|
+      one.answer = error
+      one.ring
+    end
+  end
+
+  private def close : Nil
+    return if @closed
+    @retired = true
+    @closed = true
+    @stream.close
+  end
+
+  private def give_up(waiting : Waiting, trace : Proc(Bytes, Nil)?) : Nil
+    if trace && @filled > 0
+      trace.call(copy(0, @filled))
+    end
+    @pending.delete(waiting.id)
+    @abandoned << waiting.id
+    retire
+    pass_on
+  end
+
+  # Has one of those who wait take over the reading.
+  private def pass_on : Nil
+    return if @reading || @closed
+    @pending.each do |_, one|
+      if one.waits?
+        one.ring
+        return
+      end
+    end
+  end
+
+  # Reads once, and hands out what is whole.
+  private def read(ms : Int32, trace : Proc(Bytes, Nil)?) : Nil | Cancelled
+    got = @stream.read(@buffer[@filled, @buffer.size - @filled], ms)
+    # Closed by another task: everybody has been told why.
+    return nil if @closed
+    return got if got.is_a?(Cancelled)
+    if got.is_a?(ModbusError)
+      return nil if got.kind == ErrorKind::Timeout
+      return lose(got, trace)
+    end
+    return lose(ModbusError.new(ErrorKind::Connection, "the device closed the connection"), trace) if got == 0
+    @filled += got
+    problem = @datagrams ? take_datagram(trace) : take_messages(trace)
+    problem.nil? ? nil : lose(problem, trace)
+  end
+
+  private def lose(error : ModbusError, trace : Proc(Bytes, Nil)?) : Nil
+    trace.call(copy(0, @filled)) if trace && @filled > 0
+    fail(error)
+  end
+
+  private def take_messages(trace : Proc(Bytes, Nil)?) : ModbusError?
+    from = 0
+    while @filled - from >= HEADER_SIZE
+      header = parse_header(@buffer[from, HEADER_SIZE])
+      break if header.is_a?(ModbusError)
+      size = HEADER_SIZE + header.pdu_size
+      break if @filled - from < size
+      problem = check(header)
+      break unless problem.nil?
+      trace.call(copy(from, size)) if trace
+      hand_out(header, copy(from + HEADER_SIZE, header.pdu_size))
+      from += size
+    end
+    # What is left moves to the front.
+    index = 0
+    while from + index < @filled
+      @buffer[index] = @buffer[from + index]
+      index += 1
+    end
+    @filled = index
+    return header if header.is_a?(ModbusError)
+    problem
+  end
+
+  private def take_datagram(trace : Proc(Bytes, Nil)?) : ModbusError?
+    size = @filled
+    header = parse_header(@buffer[0, size])!
+    if @pending.has_key?(header.transaction_id)
+      problem = check(header)
+      return problem unless problem.nil?
+      return invalid("datagram is #{size} bytes, not #{HEADER_SIZE + header.pdu_size}") if size != HEADER_SIZE + header.pdu_size
+      trace.call(copy(0, size)) if trace
+      hand_out(header, copy(HEADER_SIZE, header.pdu_size))
+    elsif trace
+      trace.call(copy(0, size))
+    end
+    @filled = 0
+    nil
+  end
+
+  private def check(header : Header) : ModbusError?
+    waiting = @pending[header.transaction_id]?
+    if waiting.nil?
+      return nil if @abandoned.includes?(header.transaction_id)
+      return invalid("transaction id #{header.transaction_id} is of no request") if @pending.size != 1
+      return invalid("transaction id is #{header.transaction_id}, not #{@pending.first_key}")
+    end
+    header.unit_id == waiting.unit ? nil : invalid("unit id is #{header.unit_id}, not #{waiting.unit}")
+  end
+
+  private def hand_out(header : Header, pdu : Bytes) : Nil
+    waiting = @pending.delete(header.transaction_id)
+    if waiting.nil?
+      @abandoned.delete(header.transaction_id)
+      return
+    end
+    waiting.answer = pdu
+    waiting.ring
+    close if @retired && @pending.empty?
+  end
+
+  private def copy(from : Int32, size : Int32) : Bytes
+    Bytes.new(size) { |i| @buffer[from + i] }
+  end
+end

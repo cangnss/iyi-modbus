@@ -1,0 +1,139 @@
+# Hours of bad weather: clients read and write through devices that fail in
+# another way every few milliseconds, and every value answered is checked.
+#
+#     iyi build --release -o soak bench/soak.iyi && ./soak 3600
+#
+# The argument is seconds. It prints a line now and then, and ends with 1 at
+# the first wrong value or the first device that does not come back.
+module bench/soak
+
+import std/int
+import std/random::{Random}
+import std/text
+import std/time::{Time}
+import client::{ModbusClient}
+import protocol::{Framing, ModbusError}
+import simulator::{Fault, ModbusSimulator}
+import stream::{TcpDialer}
+
+FAULTS = [Fault::None, Fault::None, Fault::None, Fault::None, Fault::None, Fault::None, Fault::Silent, Fault::Disconnect, Fault::Truncate, Fault::Fragment, Fault::Garbage, Fault::Oversized, Fault::Busy]
+
+def holds(unit : Int32, address : Int32) : UInt16
+  (unit * 1000 + address).to_u16
+end
+
+def wrong(what : String) : NoReturn
+  STDERR.puts "WRONG: #{what}"
+  exit 1
+end
+
+seconds = (Program.args[0]? || "60").to_i? || 60
+finish = Time.monotonic.total_seconds + seconds
+good = 0_i64
+bad = 0_i64
+cancelled = 0_i64
+rounds = 0
+
+group do |g|
+  [{Framing::Tcp, 1}, {Framing::Tcp, 8}, {Framing::Rtu, 1}, {Framing::Ascii, 1}].each do |framing, at_once|
+    g.spawn(unit: :same) do
+      random = Random.new((at_once * 100 + framing.value).to_u64)
+      port = 0
+      while Time.monotonic.total_seconds < finish
+        # A minute with one device, which is then switched off and on again.
+        gateway = ModbusSimulator.new("127.0.0.1", port, framing: framing)
+        port = gateway.port
+        (1..8).each do |unit|
+          device = gateway.add(unit, 200)
+          200.times { |i| device.input_registers[i] = holds(unit, i) }
+        end
+        client = ModbusClient.new(TcpDialer.new("127.0.0.1", port), framing, timeout_ms: 100, allow_writes: true, max_in_flight: at_once)
+        until_then = Time.monotonic.total_seconds + 20
+        until_then = finish if until_then > finish
+        group do |inner|
+          inner.spawn(unit: :same) do
+            gateway.serve
+            0
+          end
+          busy = 8
+          pace = framing == Framing::Tcp ? 2 : 60
+          (1..8).each do |unit|
+            inner.spawn(unit: :same) do
+              # The last write that went well, and those that failed, which a
+              # device may still carry out later.
+              sure = 0_u16
+              failed = [] of UInt16
+              number = 0
+              while Time.monotonic.total_seconds < until_then
+                address = random.rand(100)
+                count = 1 + random.rand(100)
+                values = nil.as(Array(UInt16) | ModbusError | Cancelled | Nil)
+                if random.rand(20) == 0
+                  # A task that is cancelled on the way, or before its turn.
+                  group do |short|
+                    short.spawn(unit: :same) do
+                      values = client.read_input_registers(address, count, unit: unit)
+                      0
+                    end
+                    sleep(random.rand(3))
+                    short.cancel_children
+                    0
+                  end
+                  cancelled += 1 unless values.is_a?(Array(UInt16)) || values.is_a?(ModbusError)
+                else
+                  values = client.read_input_registers(address, count, unit: unit)
+                end
+                got = values
+                if got.is_a?(Array(UInt16))
+                  good += 1
+                  count.times { |i| wrong("#{framing} unit #{unit} register #{address + i} is #{got[i]}") if got[i] != holds(unit, address + i) }
+                elsif got.is_a?(ModbusError)
+                  bad += 1
+                end
+                number = (number + 1) % 60000
+                if client.write_register(7, number.to_u16, unit: unit).nil?
+                  sure = number.to_u16
+                else
+                  failed << number.to_u16
+                end
+                back = client.read_holding_registers(7, 1, unit: unit)
+                if back.is_a?(Array(UInt16))
+                  wrong("#{framing} unit #{unit} was written #{sure}, and has #{back[0]}") if back[0] != sure && !failed.includes?(back[0])
+                end
+              end
+              busy -= 1
+              0
+            end
+          end
+          while busy > 0
+            gateway.fault = FAULTS[random.rand(FAULTS.size)]
+            gateway.delay_ms = random.rand(40) == 0 ? 110 : 0
+            break if sleep(pace + random.rand(pace * 4)).is_a?(Cancelled)
+          end
+          gateway.fault = Fault::None
+          gateway.delay_ms = 0
+          sleep(150)
+          (1..8).each do |unit|
+            values = client.read_input_registers(3, 1, unit: unit)
+            wrong("#{framing} unit #{unit} did not come back: #{values.is_a?(ModbusError) ? values.message : values}") if values != [holds(unit, 3)]
+          end
+          client.close
+          gateway.close
+          0
+        end
+        rounds += 1
+      end
+      0
+    end
+  end
+  g.spawn(unit: :same) do
+    while Time.monotonic.total_seconds < finish
+      sleep(30000)
+      puts "#{(seconds - (finish - Time.monotonic.total_seconds)).to_i} s: #{good} good reads, #{bad} failed, #{cancelled} cancelled, #{rounds} devices replaced"
+      STDOUT.flush
+    end
+    0
+  end
+  0
+end
+puts "no wrong value in #{good} reads; #{bad} failed as they should, #{cancelled} were cancelled; #{rounds} devices replaced"

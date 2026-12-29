@@ -18,10 +18,10 @@ import values::{WordOrder, to_float32, to_float64, to_int64, to_text}
 how = Program.args[0]
 where = Program.args[1]
 client = case how
-         when "tcp"          then ModbusClient.new("127.0.0.1", where.to_i, allow_writes: true)
+         when "tcp"          then ModbusClient.new("127.0.0.1", where.to_i, allow_writes: true, max_in_flight: 8)
          when "rtu"          then ModbusClient.new(TcpDialer.new("127.0.0.1", where.to_i), Framing::Rtu, allow_writes: true)
          when "ascii"        then ModbusClient.new(TcpDialer.new("127.0.0.1", where.to_i), Framing::Ascii, allow_writes: true)
-         when "udp"          then ModbusClient.new(UdpDialer.new("127.0.0.1", where.to_i), Framing::Udp, allow_writes: true)
+         when "udp"          then ModbusClient.new(UdpDialer.new("127.0.0.1", where.to_i), Framing::Udp, allow_writes: true, max_in_flight: 8)
          when "ascii-serial" then ModbusClient.new(SerialDialer.new(where, 19200), Framing::Ascii, allow_writes: true)
          when "serial"       then ModbusClient.new(SerialDialer.new(where, 19200), Framing::Rtu, allow_writes: true)
          else
@@ -30,7 +30,7 @@ client = case how
            config.roots = Certificate.from_pem(File.read("#{folder}/ca.pem")).or_panic
            config.identity = TlsIdentity.from_pem(File.read("#{folder}/client.pem"), File.read("#{folder}/client.key")).or_panic
            config.min_version = TlsVersion::TLS12 if how == "tls12"
-           ModbusClient.new(TlsDialer.new("localhost", where.to_i, config), allow_writes: true, timeout_ms: 5000)
+           ModbusClient.new(TlsDialer.new("localhost", where.to_i, config), allow_writes: true, timeout_ms: 5000, max_in_flight: 8)
          end
 
 assert_eq [555_u16, 0_u16, 100_u16], client.read_holding_registers(107, 3).or_panic
@@ -44,6 +44,22 @@ assert_eq ["ACME", "PLC-1", "v3", "http://acme.example", "Big PLC", "Mark 1", "p
 assert_eq [true, false, true, true, false, false, true, true, true, false], client.read_coils(19, 10).or_panic
 assert_eq [false, true, true], client.read_discrete_inputs(30, 3).or_panic
 assert_eq 125, client.read_holding_registers(0, 125).or_panic.size
+
+# Twenty tasks at once, eight requests on their way where the messages have
+# numbers.
+one_by_one = client.read_holding_registers(100, 60).or_panic
+group do |g|
+  20.times do |task|
+    g.spawn(unit: :same) do
+      10.times do |round|
+        address = (task * 7 + round * 11) % 50
+        assert_eq one_by_one[address, 10], client.read_holding_registers(100 + address, 10).or_panic
+      end
+      0
+    end
+  end
+  0
+end
 
 client.write_register(50, 4321_u16).or_panic
 client.write_registers(51, [1_u16, 2_u16, 65535_u16]).or_panic

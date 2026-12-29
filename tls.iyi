@@ -17,18 +17,23 @@ import std/int
 import std/slice::{Bytes, Slice}
 import std/text
 import std/socket::{IyiSocket}
+import std/time::{Time}
 import std/tls::{TlsClient, TlsConfig, TlsConnection, TlsError, TlsServer, TlsServerConfig}
 import protocol::{ErrorKind, ModbusError}
+import source::{address?}
 import simulator::{ModbusSimulator}
-import stream::{ByteStream, Dialer}
+import stream::{ByteStream, Dialer, connected}
 
 pub class TlsDialer < Dialer
   getter host : String
   getter port : Int32
+  # The address of this computer to connect from; see `TcpDialer`.
+  getter from : String?
   @config : TlsConfig
 
-  def initialize(@host : String, @port : Int32 = 802, @config : TlsConfig = TlsConfig.new)
+  def initialize(@host : String, @port : Int32 = 802, @config : TlsConfig = TlsConfig.new, *, @from : String? = nil)
     raise "port #{@port} is not 1 to 65535" if @port < 1 || @port > 65535
+    raise "#{@from} is not an IP address to connect from" if (own = @from) && !address?(own)
   end
 
   def name : String
@@ -36,7 +41,11 @@ pub class TlsDialer < Dialer
   end
 
   def dial(ms : Int32) : ByteStream | ModbusError | Cancelled
-    connection = TlsClient.connect(@host, @port, @config, ms)
+    deadline = Time.monotonic.total_milliseconds + ms
+    socket = connected(@host, @port, @from, ms)
+    return socket unless socket.is_a?(IyiSocket)
+    left = (deadline - Time.monotonic.total_milliseconds).to_i32
+    connection = TlsClient.over(socket, @host, @config, left < 1 ? 1 : left)
     return failed(connection) if connection.is_a?(TlsError)
     TlsStream.new(connection)
   end

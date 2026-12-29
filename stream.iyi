@@ -6,6 +6,7 @@ import std/int
 import std/slice::{Bytes, Slice}
 import std/socket::{IyiSocket, SocketError}
 import protocol::{ErrorKind, ModbusError}
+import source::{address?, connect_from}
 
 # An open connection.
 pub abstract class ByteStream
@@ -28,9 +29,13 @@ end
 pub class TcpDialer < Dialer
   getter host : String
   getter port : Int32
+  # The address of this computer to connect from, nil to let the system pick:
+  # for a computer on several networks. Not on Windows.
+  getter from : String?
 
-  def initialize(@host : String, @port : Int32)
+  def initialize(@host : String, @port : Int32, *, @from : String? = nil)
     raise "port #{@port} is not 1 to 65535" if @port < 1 || @port > 65535
+    raise "#{@from} is not an IP address to connect from" if (own = @from) && !address?(own)
   end
 
   def name : String
@@ -38,10 +43,8 @@ pub class TcpDialer < Dialer
   end
 
   def dial(ms : Int32) : ByteStream | ModbusError | Cancelled
-    socket = IyiSocket.connect(@host, @port, timeout_ms: ms)
-    return lost(socket) if socket.is_a?(SocketError)
-    return socket if socket.is_a?(Cancelled)
-    TcpStream.new(socket)
+    socket = connected(@host, @port, @from, ms)
+    socket.is_a?(IyiSocket) ? TcpStream.new(socket) : socket
   end
 end
 
@@ -69,6 +72,14 @@ pub class TcpStream < ByteStream
   def close : Nil
     @socket.close unless @socket.closed?
   end
+end
+
+# A connection to *host* and *port*, from the address *from* unless it is nil.
+pub def connected(host : String, port : Int32, from : String?, ms : Int32) : IyiSocket | ModbusError | Cancelled
+  socket = from.nil? ? IyiSocket.connect(host, port, timeout_ms: ms) : connect_from(from, host, port, ms)
+  return lost(socket) if socket.is_a?(SocketError)
+  return ModbusError.new(ErrorKind::Connection, socket) if socket.is_a?(String)
+  socket
 end
 
 private def lost(error : SocketError) : ModbusError

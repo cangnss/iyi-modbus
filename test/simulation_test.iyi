@@ -1,0 +1,208 @@
+# Bad days at a plant, played through with the simulator. Whatever goes wrong
+# on the way, two things must hold: a value that is answered is the right one,
+# and once the trouble is over everything works again.
+module test/simulation_test
+
+import std/int
+import std/random::{Random}
+import std/time::{Time}
+import std/udp::{UdpSocket}
+import client::{ModbusClient}
+import protocol::{ErrorKind, Framing, ModbusError}
+import simulator::{Exchange, Fault, ModbusSimulator}
+import stream::{TcpDialer}
+import udp::{UdpDialer, serve_udp}
+
+# What register *address* of *unit* holds.
+def holds(unit : Int32, address : Int32) : UInt16
+  (unit * 1000 + address).to_u16
+end
+
+# A gateway with four devices behind it.
+def plant(framing : Framing, port : Int32 = 0) : ModbusSimulator
+  gateway = ModbusSimulator.new("127.0.0.1", port, framing: framing)
+  fill(gateway)
+  gateway
+end
+
+def fill(gateway : ModbusSimulator) : Nil
+  (1..4).each do |unit|
+    device = gateway.add(unit, 200)
+    200.times { |i| device.input_registers[i] = holds(unit, i) }
+  end
+end
+
+# Tasks read and write through *client* while the gateway misbehaves in
+# another way every *pace* milliseconds or some more. Answers how many reads went well and
+# how many did not.
+def trouble(client : ModbusClient, gateway : ModbusSimulator, faults : Array(Fault), pace : Int32, seed : UInt64) : Tuple(Int32, Int32)
+  good = 0
+  bad = 0
+  running = 4
+  finish = Time.monotonic.total_milliseconds + 2000.0
+  group do |g|
+    g.spawn(unit: :same) do
+      random = Random.new(seed)
+      while running > 0
+        gateway.fault = faults[random.rand(faults.size)]
+        gateway.delay_ms = random.rand(8) == 0 ? 70 : 0
+        break if sleep(pace + random.rand(pace * 4)).is_a?(Cancelled)
+      end
+      gateway.fault = Fault::None
+      gateway.delay_ms = 0
+      0
+    end
+    (1..4).each do |unit|
+      g.spawn(unit: :same) do
+        random = Random.new(seed + unit.to_u64)
+        # This task alone writes to its device, so it knows what may be there:
+        # the last value that went well, or one that failed. A device may
+        # carry out a write long after its time ran out, and after later ones.
+        sure = 0_u16
+        failed = [] of UInt16
+        round = 0
+        while Time.monotonic.total_milliseconds < finish
+          round += 1
+          address = random.rand(190)
+          count = 1 + random.rand(10)
+          values = client.read_input_registers(address, count, unit: unit)
+          if values.is_a?(Array(UInt16))
+            good += 1
+            assert_eq Array(UInt16).new(count) { |i| holds(unit, address + i) }, values
+          else
+            bad += 1
+          end
+          number = round.to_u16
+          written = client.write_register(7, number, unit: unit)
+          if written.nil?
+            sure = number
+          else
+            failed << number
+          end
+          back = client.read_holding_registers(7, 1, unit: unit)
+          if back.is_a?(Array(UInt16))
+            assert_includes failed + [sure], back[0]
+          end
+          sleep(1)
+        end
+        running -= 1
+        0
+      end
+    end
+    0
+  end
+  {good, bad}
+end
+
+FAULTS = [Fault::None, Fault::None, Fault::None, Fault::Silent, Fault::Disconnect, Fault::Truncate, Fault::Fragment, Fault::Garbage, Fault::Busy]
+
+# A serial line is asked again only after a silence, so its troubles come
+# slower. With several requests on their way, an answer with another's number cannot
+# be told from the right one, so that fault is only for one at a time.
+[{Framing::Tcp, 1, FAULTS + [Fault::WrongTransaction, Fault::WrongUnit, Fault::Oversized]},
+ {Framing::Tcp, 4, FAULTS + [Fault::Oversized]},
+ {Framing::Rtu, 1, FAULTS + [Fault::WrongUnit]},
+ {Framing::Ascii, 1, FAULTS + [Fault::WrongUnit]},
+].each do |framing, at_once, faults|
+  test "never answers a wrong value on a bad day over #{framing}, #{at_once} at once" do
+    gateway = plant(framing)
+    client = ModbusClient.new(TcpDialer.new("127.0.0.1", gateway.port), framing, timeout_ms: 60, allow_writes: true, max_in_flight: at_once)
+    group do |g|
+      g.spawn(unit: :same) do
+        gateway.serve
+        0
+      end
+      good, bad = trouble(client, gateway, faults, framing == Framing::Tcp ? 5 : 60, 11_u64)
+      assert good > 3 && bad > 3, "#{good} good and #{bad} bad reads"
+      # A client of its own patience: some systems make short waits long.
+      calm = ModbusClient.new(TcpDialer.new("127.0.0.1", gateway.port), framing, timeout_ms: 2000)
+      (1..4).each { |unit| assert_eq [holds(unit, 5)], calm.read_input_registers(5, 1, unit: unit).or_panic }
+      calm.close
+      client.close
+      gateway.close
+      0
+    end
+  end
+end
+
+test "never answers a wrong value on a bad day over UDP" do
+  gateway = ModbusSimulator.new(nil)
+  fill(gateway)
+  socket = UdpSocket.bind("127.0.0.1", 0)
+  client = ModbusClient.new(UdpDialer.new("127.0.0.1", socket.local_port), Framing::Udp, timeout_ms: 60, allow_writes: true, max_in_flight: 4)
+  group do |g|
+    g.spawn(unit: :same) do
+      serve_udp(gateway, socket)
+      0
+    end
+    good, bad = trouble(client, gateway, [Fault::None, Fault::None, Fault::Silent, Fault::Truncate, Fault::Garbage, Fault::Busy], 5, 12_u64)
+    assert good > 3 && bad > 3, "#{good} good and #{bad} bad reads"
+    client.close
+    gateway.close
+    0
+  end
+  socket.close
+end
+
+test "comes back after the device was switched off and on" do
+  gateway = plant(Framing::Tcp)
+  port = gateway.port
+  client = ModbusClient.new("127.0.0.1", port, timeout_ms: 1000)
+  5.times do
+    group do |g|
+      g.spawn(unit: :same) do
+        gateway.serve
+        0
+      end
+      assert_eq [holds(2, 9)], client.read_input_registers(9, 1, unit: 2).or_panic
+      gateway.close
+      0
+    end
+    # Off: every request says so, and none waits for ever.
+    3.times { assert_eq ErrorKind::Connection, assert_error(ModbusError) { client.read_input_registers(9, 1, unit: 2) }.kind }
+    gateway = plant(Framing::Tcp, port)
+  end
+  gateway.close
+end
+
+test "keeps polling the good devices while one is dead" do
+  # Unit 9 is nobody's: a serial line says nothing then.
+  gateway = plant(Framing::Rtu)
+  client = ModbusClient.new(TcpDialer.new("127.0.0.1", gateway.port), Framing::Rtu, timeout_ms: 300)
+  group do |g|
+    g.spawn(unit: :same) do
+      gateway.serve
+      0
+    end
+    3.times do
+      [1, 9, 2, 3].each do |unit|
+        values = client.read_input_registers(3, 2, unit: unit)
+        if unit == 9
+          assert_eq ErrorKind::Timeout, values.as(ModbusError).kind
+        else
+          assert_eq [holds(unit, 3), holds(unit, 4)], values
+        end
+      end
+    end
+    client.close
+    gateway.close
+    0
+  end
+end
+
+test "a retry gets through a line that loses every other answer" do
+  gateway = plant(Framing::Tcp)
+  gateway.watch = ->(_exchange : Exchange) { gateway.fault = gateway.requests.odd? ? Fault::Truncate : Fault::None; nil }
+  client = ModbusClient.new("127.0.0.1", gateway.port, timeout_ms: 1000, retries: 1)
+  group do |g|
+    g.spawn(unit: :same) do
+      gateway.serve
+      0
+    end
+    20.times { |i| assert_eq [holds(3, i)], client.read_input_registers(i, 1, unit: 3).or_panic }
+    assert_eq 40, gateway.requests
+    client.close
+    gateway.close
+    0
+  end
+end

@@ -1,0 +1,536 @@
+# One client used by many tasks, and several requests at once on one
+# connection. The devices here are written by hand, to answer in any order,
+# late, or not at all.
+module test/shared_test
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket}
+import std/time::{Time}
+import std/udp::{UdpSocket}
+import client::{Direction, ModbusClient}
+import protocol::{ErrorKind, Framing, ModbusError, frame, write_u16}
+import simulator::{Exchange, ModbusSimulator}
+import stream::{TcpDialer}
+import udp::{UdpDialer}
+
+# The next request on *socket*, nil when it was closed. All here are twelve
+# bytes: reads.
+def next_request(socket : IyiSocket) : Bytes?
+  request = Bytes.new(12)
+  filled = 0
+  while filled < 12
+    got = socket.read(request[filled, 12 - filled])
+    return nil if !got.is_a?(Int32) || got == 0
+    filled += got
+  end
+  request
+end
+
+# The answer to *request*, a read of one register: its address plus 1000.
+def answer_to(request : Bytes) : Bytes
+  pdu = Bytes.new(4)
+  pdu[0] = request[7]
+  pdu[1] = 2_u8
+  write_u16(pdu, 2, request[8].to_i32 * 256 + request[9].to_i32 + 1000)
+  frame(request[0].to_i32 * 256 + request[1].to_i32, request[6].to_i32, pdu)
+end
+
+# Runs *device* on every connection to a port, one after another, and the
+# block with a client of it.
+def with_peer(max_in_flight : Int32, device : Proc(IyiSocket, Int32, Nil), &block : ModbusClient -> _) : Nil
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  client = ModbusClient.new("127.0.0.1", listener.local_port, timeout_ms: 400, max_in_flight: max_in_flight)
+  group do |g|
+    g.spawn(unit: :same) do
+      connection = 0
+      until listener.closed?
+        socket = listener.accept
+        break unless socket.is_a?(IyiSocket)
+        connection += 1
+        device.call(socket, connection)
+        socket.close unless socket.closed?
+      end
+      0
+    end
+    block.call(client)
+    client.close
+    listener.close
+    0
+  end
+end
+
+# What *count* tasks get that each read the register of their number at once.
+def ask_at_once(client : ModbusClient, count : Int32) : Array(Array(UInt16) | ModbusError | Cancelled | Nil)
+  results = Array(Array(UInt16) | ModbusError | Cancelled | Nil).new(count, nil)
+  group do |g|
+    count.times do |i|
+      g.spawn(unit: :same) do
+        results[i] = client.read_holding_registers(i, 1)
+        0
+      end
+    end
+    0
+  end
+  results
+end
+
+test "has eight requests on their way, answered in reverse" do
+  device = ->(socket : IyiSocket, _connection : Int32) do
+    # Nothing is answered until all eight are here.
+    requests = [] of Bytes
+    while requests.size < 8 && (request = next_request(socket))
+      requests << request
+    end
+    requests.reversed.each { |one| socket.write(answer_to(one)) }
+    next_request(socket)
+    nil
+  end
+  with_peer(8, device) do |client|
+    results = ask_at_once(client, 8)
+    8.times { |i| assert_eq [(1000 + i).to_u16], results[i] }
+    assert client.connected?, "one connection for all"
+  end
+end
+
+test "never has more on their way than it was told" do
+  most = 0
+  device = ->(socket : IyiSocket, _connection : Int32) do
+    while (request = next_request(socket))
+      # Whatever else was sent is here after a moment.
+      requests = [request]
+      socket.read_timeout_ms = 30
+      while (more = next_request(socket))
+        requests << more
+      end
+      socket.read_timeout_ms = nil
+      most = requests.size if requests.size > most
+      requests.each { |one| break unless socket.write(answer_to(one)).is_a?(Int32) }
+    end
+    nil
+  end
+  with_peer(3, device) do |client|
+    results = ask_at_once(client, 10)
+    10.times { |i| assert_eq [(1000 + i).to_u16], results[i] }
+  end
+  assert_eq 3, most
+end
+
+test "takes answers that come in one piece, and cut anywhere" do
+  (1..32).each do |cut|
+    device = ->(socket : IyiSocket, _connection : Int32) do
+      whole = [] of UInt8
+      3.times do
+        if (request = next_request(socket))
+          answer_to(request).each { |byte| whole << byte }
+        end
+      end
+      bytes = Bytes.new(whole.size) { |i| whole[i] }
+      socket.write(bytes[0, cut])
+      sleep(1)
+      socket.write(bytes[cut, bytes.size - cut])
+      next_request(socket)
+      nil
+    end
+    with_peer(3, device) do |client|
+      results = ask_at_once(client, 3)
+      3.times { |i| assert_eq [(1000 + i).to_u16], results[i] }
+    end
+  end
+end
+
+test "loses only the request that got no answer" do
+  connections = 0
+  open = 0
+  most = 0
+  device = ->(socket : IyiSocket, connection : Int32) do
+    connections = connection
+    open += 1
+    most = open if open > most
+    late = [] of Bytes
+    while (request = next_request(socket))
+      # Register 1 on the first connection is never answered, and register 2
+      # only after a while.
+      next if connection == 1 && request[9] == 1_u8
+      sleep(200) if connection == 1 && request[9] == 2_u8
+      socket.write(answer_to(request))
+    end
+    open -= 1
+    nil
+  end
+  with_peer(4, device) do |client|
+    results = ask_at_once(client, 4)
+    assert_eq ErrorKind::Timeout, results[1].as(ModbusError).kind
+    [0, 2, 3].each { |i| assert_eq [(1000 + i).to_u16], results[i] }
+    assert !client.connected?, "the connection was given up"
+    assert_eq [1001_u16], client.read_holding_registers(1, 1).or_panic
+    assert_eq 2, connections
+    assert_eq 1, most
+  end
+end
+
+test "a cancelled task leaves the others their answers" do
+  device = ->(socket : IyiSocket, _connection : Int32) do
+    requests = [] of Bytes
+    while requests.size < 3 && (request = next_request(socket))
+      requests << request
+    end
+    sleep(100)
+    requests.each { |one| socket.write(answer_to(one)) }
+    next_request(socket)
+    nil
+  end
+  # The first to ask reads for all; the last only waits. Each is cancelled
+  # once.
+  [0, 2].each do |victim|
+    with_peer(3, device) do |client|
+      results = Array(Array(UInt16) | ModbusError | Cancelled | Nil).new(3, nil)
+      group do |g|
+        3.times do |i|
+          g.spawn(unit: :same) do
+            if i == victim
+              group do |inner|
+                inner.spawn(unit: :same) do
+                  results[i] = client.read_holding_registers(i, 1)
+                  0
+                end
+                sleep(40)
+                inner.cancel_children
+                0
+              end
+            else
+              # After the first victim has begun to read, before the second.
+              sleep(10) if victim == 0
+              results[i] = client.read_holding_registers(i, 1)
+            end
+            0
+          end
+        end
+        0
+      end
+      3.times do |i|
+        if i == victim
+          assert results[i].is_a?(Cancelled) || results[i].nil?, "the cancelled one got #{results[i]}"
+        else
+          assert_eq [(1000 + i).to_u16], results[i]
+        end
+      end
+    end
+  end
+end
+
+test "a task cancelled while it waits for its turn does not lose the turn" do
+  device = ->(socket : IyiSocket, _connection : Int32) do
+    while (request = next_request(socket))
+      sleep(60)
+      socket.write(answer_to(request))
+    end
+    nil
+  end
+  with_peer(1, device) do |client|
+    results = Array(Array(UInt16) | ModbusError | Cancelled | Nil).new(3, nil)
+    group do |g|
+      g.spawn(unit: :same) do
+        results[0] = client.read_holding_registers(0, 1)
+        0
+      end
+      g.spawn(unit: :same) do
+        group do |inner|
+          inner.spawn(unit: :same) do
+            results[1] = client.read_holding_registers(1, 1)
+            0
+          end
+          sleep(20)
+          inner.cancel_children
+          0
+        end
+        0
+      end
+      g.spawn(unit: :same) do
+        sleep(5)
+        results[2] = client.read_holding_registers(2, 1)
+        0
+      end
+      0
+    end
+    assert_eq [1000_u16], results[0]
+    assert !results[1].is_a?(Array(UInt16)), "cancelled"
+    assert_eq [1002_u16], results[2]
+    assert_eq [1003_u16], client.read_holding_registers(3, 1).or_panic
+  end
+end
+
+test "passes over the answer to one that gave up, and then connects anew" do
+  connections = 0
+  device = ->(socket : IyiSocket, connection : Int32) do
+    connections = connection
+    first = connection == 1 ? next_request(socket) : nil
+    second = connection == 1 ? next_request(socket) : nil
+    if first && second
+      # The first is answered 50 ms after its time, the second within its own.
+      sleep(250)
+      socket.write(answer_to(first))
+      sleep(30)
+      socket.write(answer_to(second))
+    end
+    while (request = next_request(socket))
+      socket.write(answer_to(request))
+    end
+    nil
+  end
+  with_peer(2, device) do |client|
+    group do |g|
+      g.spawn(unit: :same) do
+        assert_eq ErrorKind::Timeout, assert_error(ModbusError) { client.read_holding_registers(1, 1) }.kind
+        0
+      end
+      sleep(200)
+      assert_eq [1002_u16], client.read_holding_registers(2, 1).or_panic
+      0
+    end
+    2.times { |i| assert_eq [(1000 + i).to_u16], client.read_holding_registers(i, 1).or_panic }
+  end
+  assert_eq 2, connections
+end
+
+test "gives no number twice while its answer is due" do
+  # One request waits while the numbers go round once.
+  device = ->(socket : IyiSocket, _connection : Int32) do
+    held = next_request(socket)
+    seen = 0
+    while (request = next_request(socket))
+      seen += 1
+      socket.write(answer_to(request))
+      if seen == 65540 && held
+        socket.write(answer_to(held))
+      end
+    end
+    nil
+  end
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  client = ModbusClient.new("127.0.0.1", listener.local_port, timeout_ms: 60000, max_in_flight: 2)
+  group do |g|
+    g.spawn(unit: :same) do
+      socket = listener.accept
+      device.call(socket, 1) if socket.is_a?(IyiSocket)
+      0
+    end
+    held = g.spawn(unit: :same) { client.read_holding_registers(7, 1).or_panic }
+    sleep(20)
+    65540.times { |i| assert_eq (1000 + i % 100).to_u16, client.read_holding_registers(i % 100, 1).or_panic[0] }
+    assert_eq [1007_u16], held.value
+    client.close
+    listener.close
+    0
+  end
+end
+
+test "a turn that comes together with the cancelling is not lost" do
+  device = ->(socket : IyiSocket, _connection : Int32) do
+    while (request = next_request(socket))
+      sleep(30)
+      socket.write(answer_to(request))
+    end
+    nil
+  end
+  with_peer(1, device) do |client|
+    group do |inner|
+      inner.spawn(unit: :same) do
+        client.read_holding_registers(1, 1)
+        0
+      end
+      # Gives its turn to the task above, which is cancelled before it runs.
+      client.read_holding_registers(0, 1).or_panic
+      inner.cancel_children
+      0
+    end
+    assert_eq [1002_u16], client.read_holding_registers(2, 1).or_panic
+  end
+end
+
+test "tells everybody when the connection is lost, or closed" do
+  device = ->(socket : IyiSocket, connection : Int32) do
+    3.times { next_request(socket) }
+    # The second time, the client itself closes.
+    next_request(socket) if connection == 2
+    nil
+  end
+  with_peer(3, device) do |client|
+    ask_at_once(client, 3).each { |result| assert_eq ErrorKind::Connection, result.as(ModbusError).kind }
+    group do |g|
+      g.spawn(unit: :same) do
+        sleep(50)
+        client.close
+        0
+      end
+      started = Time.monotonic
+      ask_at_once(client, 3).each { |result| assert_includes result.as(ModbusError).message, "the client was closed" }
+      assert (Time.monotonic - started).total_milliseconds < 350.0, "without waiting for the timeout"
+      0
+    end
+  end
+end
+
+test "refuses an answer to a question nobody asked" do
+  device = ->(socket : IyiSocket, _connection : Int32) do
+    if (request = next_request(socket))
+      request[1] = request[1] ^ 0x40_u8
+      socket.write(answer_to(request))
+    end
+    next_request(socket)
+    nil
+  end
+  with_peer(4, device) do |client|
+    assert_eq ErrorKind::Protocol, assert_error(ModbusError) { client.read_holding_registers(0, 1) }.kind
+  end
+end
+
+test "traces every message once" do
+  device = ->(socket : IyiSocket, _connection : Int32) do
+    requests = [] of Bytes
+    while requests.size < 4 && (request = next_request(socket))
+      requests << request
+    end
+    requests.each { |one| socket.write(answer_to(one)) }
+    next_request(socket)
+    nil
+  end
+  with_peer(4, device) do |client|
+    sent = 0
+    received = [] of String
+    client.trace = ->(way : Direction, bytes : Bytes) do
+      if way == Direction::Sent
+        sent += 1
+      else
+        received << bytes.hexstring
+      end
+      nil
+    end
+    ask_at_once(client, 4)
+    assert_eq 4, sent
+    assert_eq 4, received.uniq.size
+    received.each { |message| assert_eq 22, message.size }
+  end
+end
+
+test "asks a device over UDP several things at once" do
+  socket = UdpSocket.bind("127.0.0.1", 0)
+  client = ModbusClient.new(UdpDialer.new("127.0.0.1", socket.local_port), Framing::Udp, timeout_ms: 500, max_in_flight: 4)
+  group do |g|
+    g.spawn(unit: :same) do
+      requests = [] of Bytes
+      port = 0
+      while requests.size < 4
+        got = socket.receive_from
+        break if got.is_a?(Cancelled)
+        requests << got[0]
+        port = got[2]
+      end
+      # Backwards, each twice, with rubbish between.
+      requests.reversed.each do |one|
+        2.times { socket.send_to(answer_to(one), "127.0.0.1", port) }
+      end
+      0
+    end
+    results = ask_at_once(client, 4)
+    4.times { |i| assert_eq [(1000 + i).to_u16], results[i] }
+    client.close
+    0
+  end
+  socket.close
+end
+
+[Framing::Tcp, Framing::Rtu, Framing::Ascii].each do |framing|
+  test "serves tasks in turn over #{framing}" do
+    device = ModbusSimulator.new(framing: framing)
+    device.holding_registers.size.times { |i| device.holding_registers[i] = (i + 1000).to_u16 }
+    order = [] of Int32
+    device.watch = ->(exchange : Exchange) { order << exchange.request[2].to_i32; nil }
+    client = ModbusClient.new(TcpDialer.new("127.0.0.1", device.port), framing, timeout_ms: 2000)
+    group do |g|
+      g.spawn(unit: :same) do
+        device.serve
+        0
+      end
+      results = ask_at_once(client, 20)
+      20.times { |i| assert_eq [(1000 + i).to_u16], results[i] }
+      assert_eq Array(Int32).new(20) { |i| i }, order
+      assert_eq 1, device.clients
+      client.close
+      device.close
+      0
+    end
+  end
+end
+
+test "refuses a number of requests that cannot be" do
+  assert_panics("max in flight 0") { ModbusClient.new("127.0.0.1", max_in_flight: 0) }
+  assert_panics("one request at a time") { ModbusClient.new(TcpDialer.new("127.0.0.1", 502), Framing::Rtu, max_in_flight: 2) }
+end
+
+# The address to connect from.
+
+test "connects from the address it was given" do
+  {% if flag?(:win32) %}
+    error = assert_error(ModbusError) { ModbusClient.new("127.0.0.1", 502, from: "127.0.0.1").read_coils(0, 1) }
+    assert_includes error.message, "Windows"
+  {% else %}
+  listener = IyiSocket.listen("127.0.0.1", 0)
+  # Linux has all of 127.x.x.x; elsewhere only this one is there.
+  own = {% if flag?(:linux) %} "127.0.0.2" {% else %} "127.0.0.1" {% end %}
+  client = ModbusClient.new("localhost", listener.local_port, timeout_ms: 1000, from: own)
+  seen = nil.as(String?)
+  group do |g|
+    g.spawn(unit: :same) do
+      socket = listener.accept
+      if socket.is_a?(IyiSocket)
+        seen = socket.remote_address
+        if (request = next_request(socket))
+          socket.write(answer_to(request))
+        end
+        socket.close
+      end
+      0
+    end
+    assert_eq [1004_u16], client.read_holding_registers(4, 1).or_panic
+    assert_eq own, seen
+    client.close
+    listener.close
+    0
+  end
+  {% end %}
+end
+
+test "sends datagrams from the address it was given" do
+  server = UdpSocket.bind("127.0.0.1", 0)
+  own = {% if flag?(:linux) %} "127.0.0.2" {% else %} "127.0.0.1" {% end %}
+  client = ModbusClient.new(UdpDialer.new("127.0.0.1", server.local_port, from: own), Framing::Udp, timeout_ms: 1000)
+  group do |g|
+    g.spawn(unit: :same) do
+      got = server.receive_from
+      unless got.is_a?(Cancelled)
+        assert_eq own, got[1]
+        server.send_to(answer_to(got[0]), got[1], got[2])
+      end
+      0
+    end
+    assert_eq [1004_u16], client.read_holding_registers(4, 1).or_panic
+    client.close
+    0
+  end
+  server.close
+end
+
+test "says why an address cannot be connected from" do
+  # Set aside for documentation, so no computer has it.
+  {% unless flag?(:win32) %}
+    error = assert_error(ModbusError) { ModbusClient.new("127.0.0.1", 502, from: "192.0.2.1").read_coils(0, 1) }
+    assert_eq ErrorKind::Connection, error.kind
+    assert_includes error.message, "192.0.2.1"
+    assert_includes assert_error(ModbusError) { ModbusClient.new("127.0.0.1", 502, from: "::1").read_coils(0, 1) }.message, "IPv6"
+    error = assert_error(ModbusError) { ModbusClient.new(UdpDialer.new("127.0.0.1", from: "192.0.2.1"), Framing::Udp).read_coils(0, 1) }
+    assert_eq ErrorKind::Connection, error.kind
+  {% end %}
+  assert_panics("not an IP address") { TcpDialer.new("127.0.0.1", 502, from: "eth0") }
+  assert_panics("not an IP address") { UdpDialer.new("127.0.0.1", from: "") }
+end

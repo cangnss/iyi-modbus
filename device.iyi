@@ -53,7 +53,7 @@ pub class ModbusDevice
     @discrete_inputs = Array(Bool).new(size) { |_| false }
     @holding_registers = Array(UInt16).new(size) { |_| 0_u16 }
     @input_registers = Array(UInt16).new(size) { |_| 0_u16 }
-    @identity = ["iyi-modbus", "SIMULATOR", "0.3.0"]
+    @identity = ["iyi-modbus", "SIMULATOR", "0.4.0"]
     @exception_status = 0_u8
     @diagnostic_register = 0_u16
     @files = {} of Int32 => Array(UInt16)

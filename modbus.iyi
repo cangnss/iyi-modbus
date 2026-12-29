@@ -22,6 +22,7 @@ import std/x509::{Certificate}
 import client::{Direction, ModbusClient}
 import protocol::{Framing, ModbusError}
 import serial::{Parity, SerialDialer}
+import source::{address?}
 import setup::{SetupError, set_up}
 import simulator::{Exchange, ModbusSimulator}
 import stream::{Dialer, TcpDialer}
@@ -124,6 +125,7 @@ end
 
 host = "127.0.0.1"
 port = ""
+from = ""
 unit = "1"
 timeout = "1000"
 retries = "0"
@@ -155,6 +157,7 @@ options = OptionParser.new
 options.banner = USAGE
 options.on("--host HOST", "address of the device, or to listen on (127.0.0.1)") { |v| host = v }
 options.on("--port PORT", "TCP port (502, or 802 with --tls)") { |v| port = v }
+options.on("--from ADDRESS", "this computer's address to connect from, if it has several") { |v| from = v }
 options.on("--unit ID", "unit id (1)") { |v| unit = v }
 options.on("--timeout MS", "how long to wait for an answer (1000)") { |v| timeout = v }
 options.on("--retries N", "ask again after a failure, up to N times (0)") { |v| retries = v }
@@ -192,6 +195,8 @@ end
 
 stop("--serial cannot be used with --tls, --udp or --rtu") if serial != "" && (use_tls || udp || rtu)
 stop("only one of --tls, --udp, --rtu and --ascii can be used") if [use_tls, udp, rtu, ascii].count { |on| on } > 1
+stop("--from is for reaching a device over a network") if from != "" && (serial != "" || words[0] == "simulate")
+stop("--from is #{from}, not an IP address") if from != "" && !address?(from)
 stop("--ca, --cert, --key and --tls12 need --tls") if !use_tls && (ca != "" || certificate != "" || key != "" || tls12)
 stop("--cert and --key go together") if (certificate == "") != (key == "")
 port_number = port == "" ? (use_tls ? 802 : 502) : number(port, "--port", 1, 65535)
@@ -269,6 +274,7 @@ if words[0] == "simulate"
 end
 stop("--setup and --web go with simulate") if setup != "" || web != ""
 
+own = from == "" ? nil : from
 if serial != ""
   stop("--serial is a line's name, such as #{SerialDialer.example}") unless SerialDialer.name?(serial)
   dialer = SerialDialer.new(serial, number(baud, "--baud", 1, 4000000), parity_of(parity), number(stop_bits, "--stop-bits", 1, 2), number(data_bits, "--data-bits", 7, 8))
@@ -286,11 +292,11 @@ elsif use_tls
     stop(identity.message) if identity.is_a?(::Error)
     config.identity = identity
   end
-  dialer = TlsDialer.new(host, port_number, config)
+  dialer = TlsDialer.new(host, port_number, config, from: own)
 elsif udp
-  dialer = UdpDialer.new(host, port_number)
+  dialer = UdpDialer.new(host, port_number, from: own)
 else
-  dialer = TcpDialer.new(host, port_number)
+  dialer = TcpDialer.new(host, port_number, from: own)
 end
 
 on_line = framing == Framing::Rtu || framing == Framing::Ascii

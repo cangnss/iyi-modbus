@@ -10,19 +10,23 @@ module udp
 
 import std/int
 import std/slice::{Bytes, Slice}
-import std/socket::{DnsError, IyiSocket}
+import std/socket::{DnsError, IyiSocket, SocketError}
 import std/time::{Time}
 import std/udp::{UdpSocket}
 import protocol::{ErrorKind, HEADER_SIZE, MAX_PDU, ModbusError}
+import source::{address?, reachable}
 import simulator::{ModbusSimulator}
 import stream::{ByteStream, Dialer}
 
 pub class UdpDialer < Dialer
   getter host : String
   getter port : Int32
+  # The address of this computer to send from, nil to let the system pick.
+  getter from : String?
 
-  def initialize(@host : String, @port : Int32 = 502)
+  def initialize(@host : String, @port : Int32 = 502, *, @from : String? = nil)
     raise "port #{@port} is not 1 to 65535" if @port < 1 || @port > 65535
+    raise "#{@from} is not an IP address to send from" if (own = @from) && !address?(own)
   end
 
   def name : String
@@ -31,6 +35,14 @@ pub class UdpDialer < Dialer
 
   # Nothing is sent: whether a device is there shows at the first request.
   def dial(ms : Int32) : ByteStream | ModbusError | Cancelled
+    if (own = @from)
+      addresses = reachable(@host, own)
+      return addresses if addresses.is_a?(Cancelled)
+      return ModbusError.new(ErrorKind::Connection, addresses) if addresses.is_a?(String)
+      socket = UdpSocket.bind?(own, 0)
+      return ModbusError.new(ErrorKind::Connection, socket.message) if socket.is_a?(SocketError)
+      return UdpStream.new(socket, addresses[0], @port)
+    end
     found = IyiSocket.resolve(@host)
     return found if found.is_a?(Cancelled)
     return ModbusError.new(ErrorKind::Connection, "cannot find #{@host}: #{found.message}") if found.is_a?(DnsError)

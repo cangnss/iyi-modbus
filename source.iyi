@@ -1,0 +1,92 @@
+# Connecting from an address of one's own choice, for a computer on several
+# networks: std/socket lets the system choose.
+@[Unsafe("binds a socket before it connects through std/socket's own system calls, which have no public form for that")]
+module source
+
+import std/int
+import std/socket::{DnsError, IyiSocket, SocketError}
+import std/time::{Time}
+
+# Whether *text* is an IP address.
+pub def address?(text : String) : Bool
+  text.includes?(":") ? !IyiSocket.read_ipv6(text).is_a?(String) : !IyiSocket.read_ipv4(text).is_a?(String)
+end
+
+# Of the addresses *host* has, those the address *from* can talk to; or why
+# there are none.
+pub def reachable(host : String, from : String) : Array(String) | String | Cancelled
+  found = IyiSocket.resolve(host)
+  return found if found.is_a?(Cancelled)
+  return "cannot find #{host}: #{found.message}" if found.is_a?(DnsError)
+  v6 = from.includes?(":")
+  same = [] of String
+  found.each do |address|
+    text = address.to_s
+    same << text if text.includes?(":") == v6
+  end
+  return "#{host} has no IPv#{v6 ? 6 : 4} address to reach from #{from}" if same.empty?
+  same
+end
+
+# Connects to *host* and *port* from the address *from*, within *ms*.
+pub def connect_from(from : String, host : String, port : Int32, ms : Int32) : IyiSocket | String | SocketError | Cancelled
+  {% if flag?(:win32) %}
+    # Its connect call binds the socket itself, to any address.
+    "choosing the address to connect from does not work on Windows, except over UDP"
+  {% else %}
+    deadline = Time.monotonic.total_milliseconds + ms
+    addresses = reachable(host, from)
+    return addresses unless addresses.is_a?(Array(String))
+    failure = nil.as(SocketError?)
+    addresses.each do |address|
+      left = (deadline - Time.monotonic.total_milliseconds).to_i32
+      return SocketError.timed_out("connect to #{host}") if left < 1
+      got = attempt(from, address, port, left)
+      return got unless got.is_a?(SocketError)
+      failure = got
+    end
+    failure || SocketError.timed_out("connect to #{host}")
+  {% end %}
+end
+
+{% unless flag?(:win32) %}
+  # `IyiSocket.connect_to`, with a bind before it.
+  private def attempt(from : String, address : String, port : Int32, ms : Int32) : IyiSocket | SocketError | Cancelled
+    peer = IyiSocket.endpoint(address, port)
+    target, family = IyiSocket.sockaddr(address, port)
+    own, _ = IyiSocket.sockaddr(from, 0)
+    fd = IyiSocket.__sys_socket(family)
+    return SocketError.new("create a socket", IyiSocket.__sys_code(fd.to_i64)) if fd < 0
+    IyiSocket.__sys_no_sigpipe(fd)
+    # Owns the descriptor from here on.
+    socket = IyiSocket.new(fd, family)
+    socket.nodelay = true
+    IyiSocket.__sys_set_nonblock(fd)
+    bound = IyiSocket.__sys_bind(fd, own, family)
+    if bound < 0
+      code = IyiSocket.__sys_code(bound.to_i64)
+      socket.close
+      return SocketError.new("use the address #{from}", code)
+    end
+    result = IyiSocket.__sys_connect(fd, target, family, ms)
+    if result < 0 && !IyiSocket.__sys_in_progress?(result)
+      code = IyiSocket.__sys_code(result.to_i64)
+      socket.close
+      return SocketError.new("connect to #{peer}", code)
+    end
+    return socket if result >= 0
+    ready = IyiSocket.await_writable(fd, ms)
+    if ready.is_a?(Cancelled)
+      socket.close
+      return ready
+    end
+    unless ready
+      socket.close
+      return SocketError.timed_out("connect to #{peer}")
+    end
+    code = IyiSocket.__sys_sock_error(fd)
+    return socket if code == 0
+    socket.close
+    SocketError.new("connect to #{peer}", code)
+  end
+{% end %}
