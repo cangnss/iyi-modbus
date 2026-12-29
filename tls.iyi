@@ -47,19 +47,24 @@ pub class TlsDialer < Dialer
     left = (deadline - Time.monotonic.total_milliseconds).to_i32
     connection = TlsClient.over(socket, @host, @config, left < 1 ? 1 : left)
     return failed(connection) if connection.is_a?(TlsError)
-    TlsStream.new(connection)
+    TlsStream.new(connection, socket)
   end
 end
 
 class TlsStream < ByteStream
   @connection : TlsConnection
+  @socket : IyiSocket
+  @reading : Bool
 
-  def initialize(@connection : TlsConnection)
+  def initialize(@connection : TlsConnection, @socket : IyiSocket)
+    @reading = false
   end
 
   def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
     @connection.read_timeout_ms = ms < 0 ? nil : ms
+    @reading = true
     got = @connection.read(buffer.size)
+    @reading = false
     return failed(got) if got.is_a?(TlsError)
     index = 0
     while index < got.bytesize
@@ -77,7 +82,13 @@ class TlsStream < ByteStream
   end
 
   def close : Nil
-    @connection.close unless @connection.closed?
+    if @reading
+      # A TLS goodbye waits for the other side's, and two tasks cannot read
+      # at once: the one that reads is woken by the end of the socket.
+      @socket.close unless @socket.closed?
+    else
+      @connection.close unless @connection.closed? || @socket.closed?
+    end
   end
 end
 
@@ -89,7 +100,7 @@ end
 pub def serve_tls(device : ModbusSimulator, config : TlsServerConfig) : Nil
   device.serve do |socket|
     connection = TlsServer.over(socket, config)
-    connection.is_a?(TlsError) ? nil : TlsStream.new(connection)
+    connection.is_a?(TlsError) ? nil : TlsStream.new(connection, socket)
   end
 end
 
