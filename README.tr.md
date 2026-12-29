@@ -27,15 +27,17 @@ Geri kalan seçenekler `--help` ile listelenir.
 
 ## Ne yapar?
 
-- 1–6, 15 ve 16 numaralı işlevler: bobin ve register okuma, yazma.
-- 43/14 numaralı işlev: cihaza üreticisini, ürün kodunu ve sürümünü sorma.
+- pymodbus'taki 19 işlevin tamamı: bobin ve register okuma, yazma (1–6, 15, 16), tek bit değiştirme (22), aynı anda yazıp okuma (23), dosyalar (20, 21), kuyruklar (24), tanılama (7, 8, 11, 12) ve cihazı tanıma (17, 43/14). Başka işlevler için `request`.
+- Tek bağlantıdan birden çok cihaz: her istekte `unit: 17` gibi.
 - TCP, UDP ve TLS üzerinden Modbus; seri hatta veya TCP üzerinden RTU ve ASCII. Seri hat Linux, macOS ve Windows'ta.
-- 16, 32 ve 64 bitlik tam sayılar, 32 ve 64 bitlik ondalıklı sayılar (dört sıralamada da) ve metin; hem okuma hem yazma (`values.iyi`).
+- 16, 32 ve 64 bitlik tam sayılar, 32 ve 64 bitlik ondalıklı sayılar (dört sıralamada da), metin ve tek tek bitler; hem okuma hem yazma (`values.iyi`).
+- Seri hatta yayın (broadcast) yazması ve gönderdiğini duyan adaptörler (`local_echo`).
 - Hatalar ne olduğunu söyler: zaman aşımı, kopan bağlantı, anlamsız cevap veya cihazın kendi ret kodu.
+- `client.trace` veya `--trace` hattan geçen baytları gösterir.
 - Hatadan sonraki istek yeniden bağlanır. Okumalar yalnızca `retries` verirsen tekrarlanır, yazmalar hiç tekrarlanmaz.
-- Susan, bağlantıyı kesen, yarım veya anlamsız cevap verebilen bir simülatör (`simulator.iyi`).
+- Aynı bağlantı türlerinin hepsinde bir veya çok cihazı taklit eden simülatör: cihazlar JSON dosyasında tarif edilebilir (`setup.iyi`), `--web 8080` ile tarayıcıdan izlenir; susabilir, bağlantıyı kesebilir, yarım veya anlamsız cevap verebilir.
 
-Tek bağlantıda aynı anda birden çok istek desteklenmez. Simülatör yalnızca düz Modbus TCP konuşur.
+Tek bağlantıda aynı anda birden çok istek desteklenmez.
 
 Hangi adreste ne olduğunu üretici belirler ve Modbus'ta bunu sormanın yolu yoktur. Cihazın kılavuzu gerekir.
 
@@ -87,7 +89,7 @@ Sunucular (hepsine aynı küçük C yük üreteci soruyor):
 - libmodbus çağıran iş parçacığını beklettiği için 50 bağlantı 50 iş parçacığıyla ölçüldü; farklı kurulan bir program daha iyi sonuç alabilir.
 - Diğerleri yıllardır gerçek cihazlarda kullanılıyor. Bu paket henüz kullanılmadı.
 
-Koşullar ve sürümler [İngilizce README](README.md#compared-with-other-languages) dosyasında; `bench/compare/run.py` ölçümü tekrarlar.
+Ölçüm 0.2.0 sürümüyle yapıldı. Koşullar ve sürümler [İngilizce README](README.md#compared-with-other-languages) dosyasında; `bench/compare/run.py` ölçümü tekrarlar.
 
 ## Lisans
 

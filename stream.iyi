@@ -10,7 +10,8 @@ import protocol::{ErrorKind, ModbusError}
 # An open connection.
 pub abstract class ByteStream
   # Waits at most *ms* for bytes and puts what there is in *buffer*, which
-  # may be less than it holds. 0 is the other end having closed.
+  # may be less than it holds. 0 is the other end having closed. Below 0 it
+  # may wait as long as it likes, and still answer a timeout now and then.
   abstract def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
   # Sends all of *bytes*.
   abstract def write(bytes : Bytes, ms : Int32) : Nil | ModbusError | Cancelled
@@ -51,7 +52,7 @@ pub class TcpStream < ByteStream
   end
 
   def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
-    @socket.read_timeout_ms = ms
+    @socket.read_timeout_ms = ms < 0 ? nil : ms
     got = @socket.read(buffer)
     return lost(got) if got.is_a?(SocketError)
     got

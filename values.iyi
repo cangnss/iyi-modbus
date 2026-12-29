@@ -171,6 +171,21 @@ private def split(number : UInt64, count : Int32, order : WordOrder) : Array(UIn
   end
 end
 
+# The sixteen bits of each register, the lowest first: status words, where
+# every bit means something of its own.
+pub def to_bits(registers : Array(UInt16)) : Array(Bool)
+  Array(Bool).new(registers.size * 16) { |i| (registers[i // 16].to_i32 & (1 << (i % 16))) != 0 }
+end
+
+# *bits* in registers, sixteen in each and the lowest first.
+pub def from_bits(bits : Array(Bool)) : Array(UInt16)
+  Array(UInt16).new((bits.size + 15) // 16) do |i|
+    word = 0
+    16.times { |bit| word |= 1 << bit if i * 16 + bit < bits.size && bits[i * 16 + bit] }
+    word.to_u16
+  end
+end
+
 # The number with these IEEE 754 fields, by arithmetic.
 private def float(sign_bit : UInt64, exponent_bits : UInt64, fraction_bits : UInt64, special : Int32, width : Int32, bias : Int32) : Float64
   sign = sign_bit == 1_u64 ? -1.0 : 1.0

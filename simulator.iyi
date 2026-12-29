@@ -1,9 +1,20 @@
-# A Modbus TCP device that is not there: a server over four tables in
-# memory, which can also be told to misbehave the way real ones do.
+# Modbus devices that are not there: a server over devices in memory, which
+# can also be told to misbehave the way real ones do.
 #
 #     device = ModbusSimulator.new("127.0.0.1", 5020)
 #     device.holding_registers[0] = 235_u16
 #     device.serve # until `close`
+#
+# That is one device, which answers to every unit id. For several, each with
+# its own id and tables:
+#
+#     bus = ModbusSimulator.new("127.0.0.1", 5020)
+#     bus.add(1).input_registers[1] = 235_u16
+#     bus.add(2).input_registers[1] = 190_u16
+#
+# `serve` is Modbus TCP, or with another *framing* RTU or ASCII over TCP.
+# `tls` has `serve_tls`, `udp` has `serve_udp`, and `serve_line` here answers
+# on a serial line.
 #
 # For tests and for trying a client. It does not authenticate anybody, as
 # Modbus itself does not, so keep it on a network you trust.
@@ -12,11 +23,10 @@ module simulator
 import std/int
 import std/slice::{Bytes, Slice}
 import std/socket::{IyiSocket, SocketError}
-import protocol::{DEVICE_IDENTIFICATION, ENCAPSULATED, HEADER_SIZE, Header, MAX_PDU, ModbusError}
-import protocol::{MAX_READ_BITS, MAX_READ_REGISTERS, MAX_WRITE_BITS, MAX_WRITE_REGISTERS}
-import protocol::{READ_COILS, READ_DISCRETE_INPUTS, READ_HOLDING_REGISTERS, READ_INPUT_REGISTERS}
-import protocol::{WRITE_MULTIPLE_COILS, WRITE_MULTIPLE_REGISTERS, WRITE_SINGLE_COIL, WRITE_SINGLE_REGISTER}
-import protocol::{frame, pack_bits, parse_header, read_u16, unpack_bits, write_u16}
+import device::{ModbusDevice}
+import protocol::{ErrorKind, Framing, HEADER_SIZE, MAX_PDU, ModbusError}
+import protocol::{ascii_frame, frame, parse_ascii, parse_header, parse_rtu, rtu_frame, rtu_request_size, write_u16}
+import stream::{ByteStream, Dialer, TcpStream}
 
 # How the simulator answers.
 pub enum Fault
@@ -24,36 +34,59 @@ pub enum Fault
   None
   # Not at all.
   Silent
-  # With a closed connection.
+  # With a closed connection; on a serial line, not at all.
   Disconnect
   # With half of the response, then a closed connection.
   Truncate
   # With the right response, a byte at a time.
   Fragment
-  # With another request's transaction id.
+  # With another request's transaction id. A serial line has none: as it
+  # should there.
   WrongTransaction
   # With another device's unit id.
   WrongUnit
   # With bytes that are not Modbus.
   Garbage
-  # With a header that claims more than Modbus allows.
+  # With a header that claims more than Modbus allows; as above.
   Oversized
   # With exception 6, server device busy.
   Busy
 end
 
+# A request that came, and what was answered: nil for nothing.
+pub struct Exchange
+  getter unit : Int32
+  getter request : Bytes
+  getter answer : Bytes?
+
+  def initialize(@unit : Int32, @request : Bytes, @answer : Bytes?)
+  end
+end
+
+# A message taken off a stream.
+struct Message
+  getter transaction_id : Int32
+  getter unit : Int32
+  getter pdu : Bytes
+
+  def initialize(@transaction_id : Int32, @unit : Int32, @pdu : Bytes)
+  end
+end
+
+# How long a pause ends a request whose length nothing tells, or the rest of a
+# damaged one.
+GAP_MS = 30
+
 pub class ModbusSimulator
-  getter coils : Array(Bool)
-  getter discrete_inputs : Array(Bool)
-  getter holding_registers : Array(UInt16)
-  getter input_registers : Array(UInt16)
+  # The device that answers to every unit id, until `add` gives ids out.
+  getter device : ModbusDevice
+  # The devices `add` made, by unit id.
+  getter devices : Hash(Int32, ModbusDevice)
+  getter framing : Framing
   # How the next responses go wrong, until it is set back.
   property fault : Fault
   # How long to wait before each response.
   property delay_ms : Int32
-  # What it says it is: vendor, product code, revision, and on through the
-  # named objects of the specification.
-  property identity : Array(String)
   # How many clients it talks to at once. One more is hung up on, as devices
   # do, most of them after far fewer.
   getter max_clients : Int32
@@ -61,39 +94,101 @@ pub class ModbusSimulator
   getter clients : Int32
   # Requests received so far.
   getter requests : Int32
-  @listener : IyiSocket
+  # Called with every request answered or not.
+  property watch : Proc(Exchange, Nil)?
+  @listener : IyiSocket?
+  @closed : Bool
+  @size : Int32
 
-  # Listens on *host* and *port* (0: the system picks one, see `port`).
-  # Each table holds *size* items.
-  def initialize(host : String = "127.0.0.1", port : Int32 = 0, *, size : Int32 = 1000, @max_clients : Int32 = 200)
-    raise "size #{size} is not 1 to 65536" if size < 1 || size > 65536
+  # Listens on *host* and *port* (0: the system picks one, see `port`), or
+  # with a nil *host* on nothing: for `serve_line` and `serve_udp`. The tables
+  # of `device`, and of those added without a size, hold *size* items.
+  def initialize(host : String? = "127.0.0.1", port : Int32 = 0, *, @size : Int32 = 1000, @max_clients : Int32 = 200, @framing : Framing = Framing::Tcp)
     raise "max clients #{@max_clients} is not positive" if @max_clients < 1
+    raise "UDP is served by serve_udp" if @framing == Framing::Udp
+    @device = ModbusDevice.new(@size)
+    @devices = {} of Int32 => ModbusDevice
     @clients = 0
-    @coils = Array(Bool).new(size) { |_| false }
-    @discrete_inputs = Array(Bool).new(size) { |_| false }
-    @holding_registers = Array(UInt16).new(size) { |_| 0_u16 }
-    @input_registers = Array(UInt16).new(size) { |_| 0_u16 }
     @fault = Fault::None
     @delay_ms = 0
     @requests = 0
-    @identity = ["iyi-modbus", "SIMULATOR", "0.2.0"]
-    @listener = IyiSocket.listen(host, port)
+    @watch = nil
+    @closed = false
+    @listener = host.nil? ? nil : IyiSocket.listen(host, port)
   end
 
   def port : Int32
-    @listener.local_port
+    listener = @listener
+    raise "this simulator listens on no port" if listener.nil?
+    listener.local_port
   end
 
-  # Stops `serve`.
+  # A new device with the id *unit*. From the first on, ids nobody has are
+  # refused with exception 11 as a gateway does, and on a serial line not
+  # answered.
+  def add(unit : Int32, size : Int32 = @size) : ModbusDevice
+    raise "unit id #{unit} is not 1 to 255" if unit < 1 || unit > 255
+    raise "unit id #{unit} is taken" if @devices.has_key?(unit)
+    made = ModbusDevice.new(size)
+    @devices[unit] = made
+    made
+  end
+
+  # `device`'s own, for a simulator of one.
+  def coils : Array(Bool)
+    @device.coils
+  end
+
+  def discrete_inputs : Array(Bool)
+    @device.discrete_inputs
+  end
+
+  def holding_registers : Array(UInt16)
+    @device.holding_registers
+  end
+
+  def input_registers : Array(UInt16)
+    @device.input_registers
+  end
+
+  def identity : Array(String)
+    @device.identity
+  end
+
+  def identity=(identity : Array(String)) : Array(String)
+    @device.identity = identity
+  end
+
+  # `device`'s response PDU to the request *pdu*.
+  def respond(pdu : Bytes) : Bytes
+    @device.respond(pdu)
+  end
+
+  def closed? : Bool
+    @closed
+  end
+
+  # Stops every way of serving, those without a listener within a quarter of
+  # a second.
   def close : Nil
-    @listener.close unless @listener.closed?
+    @closed = true
+    if (listener = @listener)
+      listener.close unless listener.closed?
+    end
   end
 
   # Serves clients, each in a task of its own, until `close`.
   def serve : Nil
+    serve { |socket| TcpStream.new(socket).as(ByteStream) }
+  end
+
+  # The same, over what the block makes of each connection: nil to hang up.
+  def serve(&wrap : IyiSocket -> ByteStream?) : Nil
+    listener = @listener
+    raise "this simulator listens on no port" if listener.nil?
     group do |g|
-      until @listener.closed?
-        client = @listener.accept
+      until listener.closed?
+        client = listener.accept
         break if client.is_a?(Cancelled)
         if client.is_a?(SocketError)
           # Out of descriptors, most likely: asking again at once would only
@@ -105,213 +200,276 @@ pub class ModbusSimulator
           client.close
           next
         end
-        start(g, client)
+        start(g, client, wrap)
       end
       g.cancel_children
       0
     end
   end
 
-  private def start(tasks : IyiGroup, client : IyiSocket) : Nil
+  private def start(tasks : IyiGroup, client : IyiSocket, wrap : Proc(IyiSocket, ByteStream?)) : Nil
     @clients += 1
     tasks.spawn(unit: :same) do
-      converse(client)
+      if (stream = wrap.call(client))
+        converse(stream, @framing, false)
+        stream.close
+      end
       client.close unless client.closed?
       @clients -= 1
       0
     end
   end
 
-  private def converse(client : IyiSocket) : Nil
-    while true
-      head = receive(client, HEADER_SIZE)
-      return if head.nil?
-      header = parse_header(head)
-      return if header.is_a?(ModbusError)
-      pdu = receive(client, header.pdu_size)
-      return if pdu.nil?
-      @requests += 1
-      return if @delay_ms > 0 && sleep(@delay_ms).is_a?(Cancelled)
-      return unless reply(client, header, respond(pdu))
+  # Answers on the serial line *dialer* opens, until `close`; opens it again
+  # when it is lost. *framing* is `Rtu` or `Ascii`.
+  def serve_line(dialer : Dialer, framing : Framing = Framing::Rtu) : Nil | ModbusError | Cancelled
+    raise "a serial line speaks RTU or ASCII" unless framing == Framing::Rtu || framing == Framing::Ascii
+    opened = false
+    until @closed
+      stream = dialer.dial(1000)
+      return stream if stream.is_a?(Cancelled)
+      if stream.is_a?(ModbusError)
+        # One that never opened is a mistake to hear of; one that did may
+        # have been unplugged.
+        return stream unless opened
+        slept = sleep(1000)
+        return slept if slept.is_a?(Cancelled)
+        next
+      end
+      opened = true
+      ended = converse(stream, framing, true)
+      stream.close
+      return ended if ended.is_a?(Cancelled)
     end
+    nil
   end
 
-  # Sends *pdu* as the fault asks; false when the connection is to end.
-  private def reply(client : IyiSocket, header : Header, pdu : Bytes) : Bool
-    id = header.transaction_id
-    unit = header.unit_id
-    whole = frame(id, unit, pdu)
+  # The datagrams that answer *data*: none, or one. A long one is cut short by
+  # whoever received it, and refused here.
+  def answer_datagram(data : Bytes) : Array(Bytes) | Cancelled
+    none = [] of Bytes
+    header = parse_header(data)
+    return none if header.is_a?(ModbusError) || data.size != HEADER_SIZE + header.pdu_size
+    message = Message.new(header.transaction_id, header.unit_id, data[HEADER_SIZE, header.pdu_size])
+    pdu = handle(message, false)
+    return none if pdu.nil?
+    return pdu if pdu.is_a?(Cancelled)
+    whole = frame(message.transaction_id, message.unit, pdu)
     case @fault
-    in Fault::None       then sent?(client, whole)
-    in Fault::Silent     then true
-    in Fault::Disconnect then false
-    in Fault::Truncate
-      sent?(client, whole[0, whole.size // 2])
-      false
-    in Fault::Fragment
-      index = 0
-      while index < whole.size
-        return false unless sent?(client, whole[index, 1])
-        return false if sleep(1).is_a?(Cancelled)
-        index += 1
-      end
-      true
-    in Fault::WrongTransaction then sent?(client, frame((id + 1) & 0xFFFF, unit, pdu))
-    in Fault::WrongUnit        then sent?(client, frame(id, (unit + 1) & 0xFF, pdu))
-    in Fault::Garbage          then sent?(client, Bytes.new(16, 0xFF_u8))
+    in Fault::None, Fault::Fragment, Fault::Busy then [whole]
+    in Fault::Silent, Fault::Disconnect          then none
+    in Fault::Truncate                           then [whole[0, whole.size // 2]]
+    in Fault::WrongTransaction                   then [frame((message.transaction_id + 1) & 0xFFFF, message.unit, pdu)]
+    in Fault::WrongUnit                          then [frame(message.transaction_id, (message.unit + 1) & 0xFF, pdu)]
+    in Fault::Garbage                            then [Bytes.new(16, 0xFF_u8)]
     in Fault::Oversized
       write_u16(whole, 4, 65535)
-      sent?(client, whole)
-    in Fault::Busy then sent?(client, frame(id, unit, exception(pdu[0].to_i32 & 0x7F, 6)))
+      [whole]
     end
   end
 
-  private def sent?(client : IyiSocket, bytes : Bytes) : Bool
-    client.write(bytes).is_a?(Int32)
+  # Reads requests and answers them until the stream ends.
+  private def converse(stream : ByteStream, framing : Framing, serial : Bool) : Cancelled?
+    on_line = framing != Framing::Tcp
+    until @closed
+      message = framing == Framing::Tcp ? next_tcp(stream) : framing == Framing::Rtu ? next_rtu(stream) : next_ascii(stream)
+      return message if message.is_a?(Cancelled)
+      return nil if message.nil?
+      pdu = handle(message, on_line)
+      return pdu if pdu.is_a?(Cancelled)
+      next if pdu.nil?
+      return nil unless reply(stream, framing, message, pdu) || serial
+    end
+    nil
   end
 
-  # The response PDU to the request *pdu*. Requests come from outside, so
-  # every size and address is checked before it is used.
-  def respond(pdu : Bytes) : Bytes
-    return exception(0, 1) if pdu.size == 0
-    function = pdu[0].to_i32
-    case function
-    when READ_COILS               then send_bits(pdu, @coils)
-    when READ_DISCRETE_INPUTS     then send_bits(pdu, @discrete_inputs)
-    when READ_HOLDING_REGISTERS   then send_registers(pdu, @holding_registers)
-    when READ_INPUT_REGISTERS     then send_registers(pdu, @input_registers)
-    when WRITE_SINGLE_COIL        then take_coil(pdu)
-    when WRITE_SINGLE_REGISTER    then take_register(pdu)
-    when WRITE_MULTIPLE_COILS     then take_coils(pdu)
-    when WRITE_MULTIPLE_REGISTERS then take_registers(pdu)
-    when ENCAPSULATED             then identify(pdu)
-    else                               exception(function, 1)
+  # What the devices answer to *message*, or nil for nothing.
+  private def handle(message : Message, on_line : Bool) : Bytes | Cancelled | Nil
+    @requests += 1
+    if @delay_ms > 0
+      slept = sleep(@delay_ms)
+      return slept if slept.is_a?(Cancelled)
     end
-  end
-
-  # As many of the objects asked for as fit in one PDU.
-  private def identify(pdu : Bytes) : Bytes
-    return exception(ENCAPSULATED, 1) if pdu.size < 2 || pdu[1].to_i32 != DEVICE_IDENTIFICATION
-    return exception(ENCAPSULATED, 3) if pdu.size != 4 || pdu[2] < 1_u8 || pdu[2] > 3_u8
-    last = pdu[2] == 1_u8 ? 3 : @identity.size
-    last = @identity.size if @identity.size < last
-    id = pdu[3].to_i32
-    return exception(ENCAPSULATED, 2) if id >= last
-    body = [] of UInt8
-    count = 0
-    while id < last
-      text = @identity[id]
-      size = text.bytesize > 244 ? 244 : text.bytesize
-      break if 7 + body.size + 2 + size > MAX_PDU
-      body << id.to_u8 << size.to_u8
-      size.times { |i| body << text.byte_at(i) }
-      count += 1
-      id += 1
+    answer = ask(message, on_line)
+    if answer && @fault == Fault::Busy
+      answer = refusal(message.pdu, 6)
     end
-    more = id < last
-    answer = Bytes.new(7 + body.size)
-    answer[0] = pdu[0]
-    answer[1] = pdu[1]
-    answer[2] = pdu[2]
-    answer[3] = 2_u8
-    answer[4] = more ? 0xFF_u8 : 0_u8
-    answer[5] = more ? id.to_u8 : 0_u8
-    answer[6] = count.to_u8
-    body.size.times { |i| answer[7 + i] = body[i] }
+    if (watch = @watch)
+      watch.call(Exchange.new(message.unit, message.pdu, answer))
+    end
     answer
   end
 
-  private def send_bits(pdu : Bytes, table : Array(Bool)) : Bytes
-    function = pdu[0].to_i32
-    return exception(function, 3) if pdu.size != 5
-    address = read_u16(pdu, 1)
-    count = read_u16(pdu, 3)
-    return exception(function, 3) if count < 1 || count > MAX_READ_BITS
-    return exception(function, 2) if address + count > table.size
-    packed = pack_bits(Array(Bool).new(count) { |i| table[address + i] })
-    answer = Bytes.new(2 + packed.size)
-    answer[0] = pdu[0]
-    answer[1] = packed.size.to_u8
-    packed.size.times { |i| answer[2 + i] = packed[i] }
-    answer
-  end
-
-  private def send_registers(pdu : Bytes, table : Array(UInt16)) : Bytes
-    function = pdu[0].to_i32
-    return exception(function, 3) if pdu.size != 5
-    address = read_u16(pdu, 1)
-    count = read_u16(pdu, 3)
-    return exception(function, 3) if count < 1 || count > MAX_READ_REGISTERS
-    return exception(function, 2) if address + count > table.size
-    answer = Bytes.new(2 + count * 2)
-    answer[0] = pdu[0]
-    answer[1] = (count * 2).to_u8
-    count.times { |i| write_u16(answer, 2 + i * 2, table[address + i].to_i32) }
-    answer
-  end
-
-  private def take_coil(pdu : Bytes) : Bytes
-    return exception(WRITE_SINGLE_COIL, 3) if pdu.size != 5
-    address = read_u16(pdu, 1)
-    value = read_u16(pdu, 3)
-    return exception(WRITE_SINGLE_COIL, 3) if value != 0 && value != 0xFF00
-    return exception(WRITE_SINGLE_COIL, 2) if address >= @coils.size
-    @coils[address] = value != 0
-    pdu
-  end
-
-  private def take_register(pdu : Bytes) : Bytes
-    return exception(WRITE_SINGLE_REGISTER, 3) if pdu.size != 5
-    address = read_u16(pdu, 1)
-    return exception(WRITE_SINGLE_REGISTER, 2) if address >= @holding_registers.size
-    @holding_registers[address] = read_u16(pdu, 3).to_u16
-    pdu
-  end
-
-  private def take_coils(pdu : Bytes) : Bytes
-    return exception(WRITE_MULTIPLE_COILS, 3) if pdu.size < 6
-    address = read_u16(pdu, 1)
-    count = read_u16(pdu, 3)
-    size = (count + 7) // 8
-    if count < 1 || count > MAX_WRITE_BITS || pdu[5].to_i32 != size || pdu.size != 6 + size
-      return exception(WRITE_MULTIPLE_COILS, 3)
+  private def ask(message : Message, on_line : Bool) : Bytes?
+    # On a line, unit 0 is everybody.
+    if on_line && message.unit == 0
+      everybody { |device| device.answer(message.pdu, broadcast: true) }
+      return nil
     end
-    return exception(WRITE_MULTIPLE_COILS, 2) if address + count > @coils.size
-    values = unpack_bits(pdu, 6, count)
-    count.times { |i| @coils[address + i] = values[i] }
-    pdu[0, 5]
+    return @device.answer(message.pdu) if @devices.empty?
+    found = @devices[message.unit]?
+    return found.answer(message.pdu) if found
+    return refusal(message.pdu, 11) unless on_line
+    everybody { |device| device.overheard }
+    nil
   end
 
-  private def take_registers(pdu : Bytes) : Bytes
-    return exception(WRITE_MULTIPLE_REGISTERS, 3) if pdu.size < 6
-    address = read_u16(pdu, 1)
-    count = read_u16(pdu, 3)
-    size = count * 2
-    if count < 1 || count > MAX_WRITE_REGISTERS || pdu[5].to_i32 != size || pdu.size != 6 + size
-      return exception(WRITE_MULTIPLE_REGISTERS, 3)
+  private def everybody(& : ModbusDevice -> _) : Nil
+    if @devices.empty?
+      yield @device
+    else
+      @devices.each { |_, device| yield device }
     end
-    return exception(WRITE_MULTIPLE_REGISTERS, 2) if address + count > @holding_registers.size
-    count.times { |i| @holding_registers[address + i] = read_u16(pdu, 6 + i * 2).to_u16 }
-    pdu[0, 5]
   end
 
-  private def exception(function : Int32, code : Int32) : Bytes
+  private def refusal(pdu : Bytes, code : Int32) : Bytes
     answer = Bytes.new(2)
-    answer[0] = ((function | 0x80) & 0xFF).to_u8
+    answer[0] = (pdu[0].to_i32 | 0x80).to_u8
     answer[1] = code.to_u8
     answer
   end
 
-  # Exactly *count* bytes, or nil when the client has gone.
-  private def receive(client : IyiSocket, count : Int32) : Bytes?
-    buffer = Bytes.new(count)
-    filled = 0
-    while filled < count
-      got = client.read(buffer[filled, count - filled])
-      return nil unless got.is_a?(Int32)
-      return nil if got == 0
+  # Sends *pdu* as the fault asks; false when the connection is to end.
+  private def reply(stream : ByteStream, framing : Framing, message : Message, pdu : Bytes) : Bool
+    id = message.transaction_id
+    unit = message.unit
+    whole = wrapped(framing, id, unit, pdu)
+    case @fault
+    in Fault::None, Fault::Busy then sent?(stream, whole)
+    in Fault::Silent            then true
+    in Fault::Disconnect        then false
+    in Fault::Truncate
+      sent?(stream, whole[0, whole.size // 2])
+      false
+    in Fault::Fragment
+      index = 0
+      while index < whole.size
+        return false unless sent?(stream, whole[index, 1])
+        return false if sleep(1).is_a?(Cancelled)
+        index += 1
+      end
+      true
+    in Fault::WrongTransaction then sent?(stream, wrapped(framing, (id + 1) & 0xFFFF, unit, pdu))
+    in Fault::WrongUnit        then sent?(stream, wrapped(framing, id, (unit + 1) & 0xFF, pdu))
+    in Fault::Garbage          then sent?(stream, Bytes.new(16, 0xFF_u8))
+    in Fault::Oversized
+      write_u16(whole, 4, 65535) if framing == Framing::Tcp
+      sent?(stream, whole)
+    end
+  end
+
+  private def wrapped(framing : Framing, id : Int32, unit : Int32, pdu : Bytes) : Bytes
+    case framing
+    in Framing::Tcp, Framing::Udp then frame(id, unit, pdu)
+    in Framing::Rtu               then rtu_frame(unit, pdu)
+    in Framing::Ascii             then ascii_frame(unit, pdu)
+    end
+  end
+
+  private def sent?(stream : ByteStream, bytes : Bytes) : Bool
+    stream.write(bytes, 10000).nil?
+  end
+
+  # The next request, or nil when the client has gone or makes no sense: after
+  # that nobody can say where the next one starts.
+  private def next_tcp(stream : ByteStream) : Message | Cancelled | Nil
+    head = Bytes.new(HEADER_SIZE)
+    return nil unless receive(stream, head, 0, HEADER_SIZE)
+    header = parse_header(head)
+    return nil if header.is_a?(ModbusError)
+    pdu = Bytes.new(header.pdu_size)
+    return nil unless receive(stream, pdu, 0, header.pdu_size)
+    Message.new(header.transaction_id, header.unit_id, pdu)
+  end
+
+  # On a line a message that makes no sense is passed over up to the next
+  # silence.
+  private def next_rtu(stream : ByteStream) : Message | Cancelled | Nil
+    buffer = Bytes.new(MAX_PDU + 3)
+    until @closed
+      return nil unless receive(stream, buffer, 0, 1)
+      filled = 1
+      while filled < buffer.size
+        needed = rtu_request_size(buffer, filled)
+        break if needed && filled >= needed
+        most = needed && needed < buffer.size ? needed : buffer.size
+        got = stream.read(buffer[filled, most - filled], GAP_MS)
+        break if got.is_a?(ModbusError) && got.kind == ErrorKind::Timeout
+        return got if got.is_a?(Cancelled)
+        return nil if got.is_a?(ModbusError) || got == 0
+        filled += got
+      end
+      pdu = parse_rtu(buffer[0, filled], buffer[0].to_i32)
+      return Message.new(0, buffer[0].to_i32, pdu) if pdu.is_a?(Bytes)
+      everybody { |device| device.bus_error }
+      return nil unless silent?(stream)
+    end
+    nil
+  end
+
+  private def next_ascii(stream : ByteStream) : Message | Cancelled | Nil
+    digits = Bytes.new((MAX_PDU + 2) * 2)
+    char = Bytes.new(1)
+    filled = -1
+    until @closed
+      return nil unless receive(stream, char, 0, 1)
+      if char[0] == 58_u8
+        filled = 0
+      elsif char[0] == 10_u8 && filled > 0
+        text = digits[0, digits[filled - 1] == 13_u8 ? filled - 1 : filled]
+        filled = -1
+        message = ascii_message(text)
+        return message if message
+        everybody { |device| device.bus_error }
+      elsif filled >= 0
+        if filled == digits.size
+          filled = -1
+          next
+        end
+        digits[filled] = char[0]
+        filled += 1
+      end
+    end
+    nil
+  end
+
+  private def ascii_message(digits : Bytes) : Message?
+    return nil if digits.size < 6
+    unit = hex_value(digits[0]) * 16 + hex_value(digits[1])
+    pdu = parse_ascii(digits, unit)
+    pdu.is_a?(ModbusError) ? nil : Message.new(0, unit, pdu)
+  end
+
+  # 0 for what is no digit, which `parse_ascii` refuses itself.
+  private def hex_value(char : UInt8) : Int32
+    code = char.to_i32
+    code >= 48 && code <= 57 ? code - 48 : code >= 65 && code <= 70 ? code - 55 : code >= 97 && code <= 102 ? code - 87 : 0
+  end
+
+  # Reads up to a pause; false when the stream has ended.
+  private def silent?(stream : ByteStream) : Bool
+    scrap = Bytes.new(64)
+    while true
+      got = stream.read(scrap, GAP_MS)
+      return true if got.is_a?(ModbusError) && got.kind == ErrorKind::Timeout
+      return false if !got.is_a?(Int32) || got == 0
+    end
+  end
+
+  # Fills *buffer* from *from* up to *to*, waiting as long as it takes; false
+  # when the client has gone.
+  private def receive(stream : ByteStream, buffer : Bytes, from : Int32, to : Int32) : Bool
+    filled = from
+    while filled < to
+      got = stream.read(buffer[filled, to - filled], -1)
+      if got.is_a?(ModbusError) && got.kind == ErrorKind::Timeout
+        return false if @closed
+        next
+      end
+      return false unless got.is_a?(Int32)
+      return false if got == 0
       filled += got
     end
-    buffer
+    true
   end
 end

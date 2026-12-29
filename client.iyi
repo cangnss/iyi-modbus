@@ -25,6 +25,18 @@
 # Writes are refused unless the client was made with `allow_writes: true`.
 # A write to the wrong address can move a machine.
 #
+# Several devices behind one connection - on an RS-485 line, or behind a
+# gateway - are told apart by their unit id, which every method takes:
+#
+#     client.read_input_registers(1, 2, unit: 17)
+#
+# On a serial line, a write to unit 0 is a broadcast: every device carries it
+# out and none answers, so nothing says whether one did.
+#
+# To see the bytes that go over the wire:
+#
+#     client.trace = ->(way : Direction, bytes : Bytes) { STDERR.puts "#{way} #{bytes.hexstring}" }
+#
 # A client carries one request at a time. Tasks that ask at once each need a
 # client of their own.
 module client
@@ -32,7 +44,12 @@ module client
 import std/int
 import std/slice::{Bytes, Slice}
 import std/time::{Time}
-import protocol::{DeviceObject, ErrorKind, Framing, HEADER_SIZE, MAX_PDU, ModbusError}
+import protocol::{COMM_EVENT_COUNTER, COMM_EVENT_LOG, DeviceObject, ErrorKind, EventLog, FileData, FileRange}
+import protocol::{Framing, HEADER_SIZE, MAX_PDU, ModbusError, READ_EXCEPTION_STATUS, READ_WRITE_REGISTERS}
+import protocol::{REPORT_SERVER_ID, ServerId, bare_request, check_function, check_same, diagnostic_request, fifo_request}
+import protocol::{known_function?, mask_write_request, parse_diagnostic, parse_event_counter, parse_event_log}
+import protocol::{parse_exception_status, parse_fifo, parse_file_records, parse_server_id}
+import protocol::{read_file_request, read_write_request, refused, write_file_request}
 import protocol::{READ_COILS, READ_DISCRETE_INPUTS, READ_HOLDING_REGISTERS, READ_INPUT_REGISTERS}
 import protocol::{ascii_frame, check_echo, frame, identification_request, invalid, parse_bits, parse_header, parse_identification}
 import protocol::{parse_ascii, parse_registers, parse_rtu, read_request, rtu_frame, rtu_response_size}
@@ -45,6 +62,17 @@ import stream::{ByteStream, Dialer, TcpDialer}
 QUIET_MS       =  5
 FRESH_QUIET_MS = 50
 
+# How long the devices of a serial line are given to carry out a broadcast,
+# and how long a pause ends an answer whose length nothing tells.
+TURNAROUND_MS = 100
+GAP_MS        =  30
+
+# Which way bytes went, for `ModbusClient#trace`.
+pub enum Direction
+  Sent
+  Received
+end
+
 pub class ModbusClient
   getter dialer : Dialer
   getter framing : Framing
@@ -53,16 +81,24 @@ pub class ModbusClient
   getter timeout_ms : Int32
   # How many more times a failed read is asked.
   getter retries : Int32
+  # Called with every message sent, and with what came back: whole messages,
+  # or as much as there was of one that failed.
+  property trace : Proc(Direction, Bytes, Nil)?
   @allow_writes : Bool
+  @local_echo : Bool
+  @heard : Array(UInt8)
   @stream : ByteStream?
   @quiet_ms : Int32
   @transaction_id : Int32
 
-  # A client of whatever *dialer* connects to.
-  def initialize(@dialer : Dialer, @framing : Framing = Framing::Tcp, *, @unit_id : Int32 = 1, @timeout_ms : Int32 = 1000, @retries : Int32 = 0, @allow_writes : Bool = false)
-    serial = @framing == Framing::Rtu || @framing == Framing::Ascii
-    least, most = serial ? {1, 247} : {0, 255}
+  # A client of whatever *dialer* connects to. *local_echo* is for serial
+  # adapters that hear what they send: it is read back and passed over.
+  def initialize(@dialer : Dialer, @framing : Framing = Framing::Tcp, *, @unit_id : Int32 = 1, @timeout_ms : Int32 = 1000, @retries : Int32 = 0, @allow_writes : Bool = false, @local_echo : Bool = false)
+    least, most = on_line? ? {1, 247} : {0, 255}
     raise "unit id #{@unit_id} is not #{least} to #{most}" if @unit_id < least || @unit_id > most
+    raise "only a serial line has a local echo" if @local_echo && !on_line?
+    @trace = nil
+    @heard = [] of UInt8
     raise "timeout #{@timeout_ms} ms is not positive" if @timeout_ms < 1
     raise "retries #{@retries} is negative" if @retries < 0
     @stream = nil
@@ -91,46 +127,114 @@ pub class ModbusClient
     @stream = nil
   end
 
-  def read_coils(address : Int32, count : Int32) : Array(Bool) | ModbusError | Cancelled
-    read_bits(READ_COILS, address, count)
+  private def on_line? : Bool
+    @framing == Framing::Rtu || @framing == Framing::Ascii
   end
 
-  def read_discrete_inputs(address : Int32, count : Int32) : Array(Bool) | ModbusError | Cancelled
-    read_bits(READ_DISCRETE_INPUTS, address, count)
+  def read_coils(address : Int32, count : Int32, *, unit : Int32 = @unit_id) : Array(Bool) | ModbusError | Cancelled
+    read_bits(READ_COILS, address, count, unit)
   end
 
-  def read_holding_registers(address : Int32, count : Int32) : Array(UInt16) | ModbusError | Cancelled
-    read_registers(READ_HOLDING_REGISTERS, address, count)
+  def read_discrete_inputs(address : Int32, count : Int32, *, unit : Int32 = @unit_id) : Array(Bool) | ModbusError | Cancelled
+    read_bits(READ_DISCRETE_INPUTS, address, count, unit)
   end
 
-  def read_input_registers(address : Int32, count : Int32) : Array(UInt16) | ModbusError | Cancelled
-    read_registers(READ_INPUT_REGISTERS, address, count)
+  def read_holding_registers(address : Int32, count : Int32, *, unit : Int32 = @unit_id) : Array(UInt16) | ModbusError | Cancelled
+    read_registers(READ_HOLDING_REGISTERS, address, count, unit)
   end
 
-  def write_coil(address : Int32, on : Bool) : Nil | ModbusError | Cancelled
-    write(write_coil_request(address, on)!)
+  def read_input_registers(address : Int32, count : Int32, *, unit : Int32 = @unit_id) : Array(UInt16) | ModbusError | Cancelled
+    read_registers(READ_INPUT_REGISTERS, address, count, unit)
   end
 
-  def write_register(address : Int32, value : UInt16) : Nil | ModbusError | Cancelled
-    write(write_register_request(address, value)!)
+  def write_coil(address : Int32, on : Bool, *, unit : Int32 = @unit_id) : Nil | ModbusError | Cancelled
+    write(write_coil_request(address, on)!, unit)
   end
 
-  def write_coils(address : Int32, values : Array(Bool)) : Nil | ModbusError | Cancelled
-    write(write_coils_request(address, values)!)
+  def write_register(address : Int32, value : UInt16, *, unit : Int32 = @unit_id) : Nil | ModbusError | Cancelled
+    write(write_register_request(address, value)!, unit)
   end
 
-  def write_registers(address : Int32, values : Array(UInt16)) : Nil | ModbusError | Cancelled
-    write(write_registers_request(address, values)!)
+  def write_coils(address : Int32, values : Array(Bool), *, unit : Int32 = @unit_id) : Nil | ModbusError | Cancelled
+    write(write_coils_request(address, values)!, unit)
+  end
+
+  def write_registers(address : Int32, values : Array(UInt16), *, unit : Int32 = @unit_id) : Nil | ModbusError | Cancelled
+    write(write_registers_request(address, values)!, unit)
+  end
+
+  # Sets a holding register to `(value & and_mask) | (or_mask & ~and_mask)`
+  # on the device, in one step: bits change and nothing written to the others
+  # meanwhile is lost. To set bit 3: `and_mask` 0xFFF7, `or_mask` 0x0008.
+  def mask_write_register(address : Int32, and_mask : UInt16, or_mask : UInt16, *, unit : Int32 = @unit_id) : Nil | ModbusError | Cancelled
+    write(mask_write_request(address, and_mask, or_mask)!, unit)
+  end
+
+  # Writes *values* from *write_address*, then reads *count* holding registers
+  # from *read_address*, in one request. Never asked again by itself.
+  def read_write_registers(read_address : Int32, count : Int32, write_address : Int32, values : Array(UInt16), *, unit : Int32 = @unit_id) : Array(UInt16) | ModbusError | Cancelled
+    request = read_write_request(read_address, count, write_address, values)!
+    once(request, unit) { |pdu| parse_registers(pdu, READ_WRITE_REGISTERS, count) }
+  end
+
+  # The registers waiting in the queue at *address*, which stay in it.
+  def read_fifo_queue(address : Int32, *, unit : Int32 = @unit_id) : Array(UInt16) | ModbusError | Cancelled
+    repeat(fifo_request(address)!, unit) { |pdu| parse_fifo(pdu) }
+  end
+
+  # The records of each of *ranges*, in their order.
+  def read_file_records(ranges : Array(FileRange), *, unit : Int32 = @unit_id) : Array(Array(UInt16)) | ModbusError | Cancelled
+    repeat(read_file_request(ranges)!, unit) { |pdu| parse_file_records(pdu, ranges) }
+  end
+
+  def write_file_records(parts : Array(FileData), *, unit : Int32 = @unit_id) : Nil | ModbusError | Cancelled
+    write(write_file_request(parts)!, unit)
+  end
+
+  # Eight states the maker chose, one a bit.
+  def read_exception_status(*, unit : Int32 = @unit_id) : UInt8 | ModbusError | Cancelled
+    repeat(bare_request(READ_EXCEPTION_STATUS), unit) { |pdu| parse_exception_status(pdu) }
+  end
+
+  # The specification's diagnostic *sub*. These only read: 0, which answers
+  # *data* as it was sent and so tests the line, 2 (the diagnostic register),
+  # 11 (messages on the line), 12 (damaged ones), 13 (exceptions), 14
+  # (messages for this device), 15 (unanswered), 16 (refused), 17 (busy) and
+  # 18 (characters lost). The others change the device - 1 restarts its
+  # communications, 4 silences it until then, 10 clears the counters - and
+  # need `allow_writes: true`.
+  def diagnose(sub : Int32, data : Array(UInt16) = [0_u16], *, unit : Int32 = @unit_id) : Array(UInt16) | ModbusError | Cancelled
+    request = diagnostic_request(sub, data)!
+    if sub == 0 || sub == 2 || (sub >= 11 && sub <= 18)
+      repeat(request, unit) { |pdu| parse_diagnostic(pdu, request) }
+    else
+      once(request, unit) { |pdu| parse_diagnostic(pdu, request) }
+    end
+  end
+
+  # How many requests the device has carried out, and whether it is still
+  # busy with one; the rest of the log is empty.
+  def read_event_counter(*, unit : Int32 = @unit_id) : EventLog | ModbusError | Cancelled
+    repeat(bare_request(COMM_EVENT_COUNTER), unit) { |pdu| parse_event_counter(pdu) }
+  end
+
+  def read_event_log(*, unit : Int32 = @unit_id) : EventLog | ModbusError | Cancelled
+    repeat(bare_request(COMM_EVENT_LOG), unit) { |pdu| parse_event_log(pdu) }
+  end
+
+  # The older way to ask what a device is; see also `identify`.
+  def report_server_id(*, unit : Int32 = @unit_id) : ServerId | ModbusError | Cancelled
+    repeat(bare_request(REPORT_SERVER_ID), unit) { |pdu| parse_server_id(pdu) }
   end
 
   # What the device says it is: its vendor, product code and revision at
   # *level* 1, the other named objects too at 2, and the maker's own at 3.
   # Devices need not support it, and answer exception 1 when they do not.
-  def identify(level : Int32 = 1) : Array(DeviceObject) | ModbusError | Cancelled
+  def identify(level : Int32 = 1, *, unit : Int32 = @unit_id) : Array(DeviceObject) | ModbusError | Cancelled
     objects = [] of DeviceObject
     from = 0
     while true
-      page = repeat(identification_request(level, from)!) { |pdu| parse_identification(pdu) }!
+      page = repeat(identification_request(level, from)!, unit) { |pdu| parse_identification(pdu) }!
       page.objects.each { |object| objects << object }
       return objects unless page.more
       # Ids only go up, so a device cannot keep this going for ever.
@@ -142,27 +246,79 @@ pub class ModbusClient
     end
   end
 
-  private def read_bits(function : Int32, address : Int32, count : Int32) : Array(Bool) | ModbusError | Cancelled
-    repeat(read_request(function, address, count)!) { |pdu| parse_bits(pdu, function, count) }
-  end
-
-  private def read_registers(function : Int32, address : Int32, count : Int32) : Array(UInt16) | ModbusError | Cancelled
-    repeat(read_request(function, address, count)!) { |pdu| parse_registers(pdu, function, count) }
-  end
-
-  private def write(request : Bytes) : Nil | ModbusError | Cancelled
-    unless @allow_writes
-      return ModbusError.new(ErrorKind::WritesDisabled, "writes are disabled; make the client with allow_writes: true")
+  # Sends *pdu*, a function number and its data, as it is and answers the
+  # response's: for the functions a maker added. What they do nobody here can
+  # know, so it needs `allow_writes: true` and is never asked again by itself.
+  def request(pdu : Bytes, *, unit : Int32 = @unit_id) : Bytes | ModbusError | Cancelled
+    return refused("a PDU is 1 to #{MAX_PDU} bytes, not #{pdu.size}") if pdu.size < 1 || pdu.size > MAX_PDU
+    function = pdu[0].to_i32
+    return refused("function #{function} is not 1 to 127") if function < 1 || function > 127
+    once(pdu, unit) do |answer|
+      problem = check_function(answer, function)
+      problem.nil? ? answer : problem
     end
-    checked(check_echo(exchange(request)!, request))
+  end
+
+  private def read_bits(function : Int32, address : Int32, count : Int32, unit : Int32) : Array(Bool) | ModbusError | Cancelled
+    repeat(read_request(function, address, count)!, unit) { |pdu| parse_bits(pdu, function, count) }
+  end
+
+  private def read_registers(function : Int32, address : Int32, count : Int32, unit : Int32) : Array(UInt16) | ModbusError | Cancelled
+    repeat(read_request(function, address, count)!, unit) { |pdu| parse_registers(pdu, function, count) }
+  end
+
+  private def write(request : Bytes, unit : Int32) : Nil | ModbusError | Cancelled
+    return writes_disabled unless @allow_writes
+    return broadcast(request) if unit == 0 && on_line?
+    check_unit(unit)!
+    pdu = exchange(request, unit)!
+    # A coil or register is repeated whole, and so are a mask and a file;
+    # of several coils or registers only where and how many.
+    checked(request[0] == 15_u8 || request[0] == 16_u8 ? check_echo(pdu, request) : check_same(pdu, request))
+  end
+
+  private def writes_disabled : ModbusError
+    ModbusError.new(ErrorKind::WritesDisabled, "writes are disabled; make the client with allow_writes: true")
+  end
+
+  private def check_unit(unit : Int32) : Nil | ModbusError
+    least, most = on_line? ? {1, 247} : {0, 255}
+    return refused("unit id #{unit} is not #{least} to #{most}") if unit < least || unit > most
+    nil
+  end
+
+  # Sends *request* to every device on the line, and waits for them to have
+  # carried it out rather than for an answer.
+  private def broadcast(request : Bytes) : Nil | ModbusError | Cancelled
+    result = tell(request)
+    close unless result.nil?
+    result
+  end
+
+  private def tell(request : Bytes) : Nil | ModbusError | Cancelled
+    stream = connection!
+    wait_for_silence(stream)!
+    message = @framing == Framing::Ascii ? ascii_frame(0, request) : rtu_frame(0, request)
+    send(stream, message, now + @timeout_ms)!
+    slept = sleep(TURNAROUND_MS)
+    slept.is_a?(Cancelled) ? slept : nil
+  end
+
+  # Asks *request*, which may change the device, and reads the answer with
+  # the block.
+  private def once(request : Bytes, unit : Int32, &block : Bytes -> T | ModbusError) : T | ModbusError | Cancelled forall T
+    return writes_disabled unless @allow_writes
+    check_unit(unit)!
+    checked(block.call(exchange(request, unit)!))
   end
 
   # Asks *request* and reads the answer with the block, again while tries are
   # left and the failure may pass. A device's refusal is an answer.
-  private def repeat(request : Bytes, &block : Bytes -> T | ModbusError) : T | ModbusError | Cancelled forall T
+  private def repeat(request : Bytes, unit : Int32, &block : Bytes -> T | ModbusError) : T | ModbusError | Cancelled forall T
+    check_unit(unit)!
     left = @retries
     while true
-      pdu = exchange(request)
+      pdu = exchange(request, unit)
       return pdu if pdu.is_a?(Cancelled)
       result = pdu.is_a?(ModbusError) ? pdu : checked(block.call(pdu))
       return result unless result.is_a?(ModbusError)
@@ -181,8 +337,12 @@ pub class ModbusClient
   end
 
   # Sends *pdu* and answers the response's PDU.
-  private def exchange(pdu : Bytes) : Bytes | ModbusError | Cancelled
-    result = attempt(pdu)
+  private def exchange(pdu : Bytes, unit : Int32) : Bytes | ModbusError | Cancelled
+    result = attempt(pdu, unit)
+    if (trace = @trace) && !@heard.empty?
+      trace.call(Direction::Received, Bytes.new(@heard.size) { |i| @heard[i] })
+      @heard.clear
+    end
     if result.is_a?(Bytes)
       @quiet_ms = QUIET_MS
     else
@@ -191,53 +351,93 @@ pub class ModbusClient
     result
   end
 
-  private def attempt(pdu : Bytes) : Bytes | ModbusError | Cancelled
+  private def attempt(pdu : Bytes, unit : Int32) : Bytes | ModbusError | Cancelled
     stream = connection!
     case @framing
-    in Framing::Tcp   then attempt_tcp(stream, pdu)
-    in Framing::Rtu   then attempt_rtu(stream, pdu)
-    in Framing::Ascii then attempt_ascii(stream, pdu)
-    in Framing::Udp   then attempt_udp(stream, pdu)
+    in Framing::Tcp   then attempt_tcp(stream, pdu, unit)
+    in Framing::Rtu   then attempt_rtu(stream, pdu, unit)
+    in Framing::Ascii then attempt_ascii(stream, pdu, unit)
+    in Framing::Udp   then attempt_udp(stream, pdu, unit)
     end
   end
 
-  private def attempt_tcp(stream : ByteStream, pdu : Bytes) : Bytes | ModbusError | Cancelled
+  private def attempt_tcp(stream : ByteStream, pdu : Bytes, unit : Int32) : Bytes | ModbusError | Cancelled
     @transaction_id = (@transaction_id + 1) & 0xFFFF
     deadline = now + @timeout_ms
-    stream.write(frame(@transaction_id, @unit_id, pdu), @timeout_ms)!
+    send(stream, frame(@transaction_id, unit, pdu), deadline)!
     head = Bytes.new(HEADER_SIZE)
     receive(stream, head, 0, HEADER_SIZE, deadline)!
     header = parse_header(head)!
     if header.transaction_id != @transaction_id
       return invalid("transaction id is #{header.transaction_id}, not #{@transaction_id}")
     end
-    if header.unit_id != @unit_id
-      return invalid("unit id is #{header.unit_id}, not #{@unit_id}")
+    if header.unit_id != unit
+      return invalid("unit id is #{header.unit_id}, not #{unit}")
     end
     body = Bytes.new(header.pdu_size)
     receive(stream, body, 0, header.pdu_size, deadline)!
     body
   end
 
-  private def attempt_rtu(stream : ByteStream, pdu : Bytes) : Bytes | ModbusError | Cancelled
+  private def attempt_rtu(stream : ByteStream, pdu : Bytes, unit : Int32) : Bytes | ModbusError | Cancelled
     wait_for_silence(stream)!
     deadline = now + @timeout_ms
-    stream.write(rtu_frame(@unit_id, pdu), @timeout_ms)!
+    send(stream, rtu_frame(unit, pdu), deadline)!
     buffer = Bytes.new(MAX_PDU + 3)
     filled = 0
+    return attempt_unknown(stream, buffer, unit, deadline) unless known_function?(pdu[0].to_i32)
     needed = 2
     while filled < needed
       receive(stream, buffer, filled, needed, deadline)!
       filled = needed
-      needed = rtu_response_size(buffer, filled)!
+      needed = rtu_response_size(buffer, filled, pdu)!
     end
-    parse_rtu(buffer[0, filled], @unit_id)
+    parse_rtu(buffer[0, filled], unit)
   end
 
-  private def attempt_ascii(stream : ByteStream, pdu : Bytes) : Bytes | ModbusError | Cancelled
+  # An answer that does not say how long it is ends where the line falls
+  # silent.
+  private def attempt_unknown(stream : ByteStream, buffer : Bytes, unit : Int32, deadline : Float64) : Bytes | ModbusError | Cancelled
+    receive(stream, buffer, 0, 1, deadline)!
+    filled = 1
+    while filled < buffer.size
+      got = stream.read(buffer[filled, buffer.size - filled], GAP_MS)
+      break if got.is_a?(ModbusError) && got.kind == ErrorKind::Timeout
+      return got unless got.is_a?(Int32)
+      return closed_error if got == 0
+      hear(buffer, filled, got)
+      filled += got
+      return timed_out if now > deadline
+    end
+    parse_rtu(buffer[0, filled], unit)
+  end
+
+  # Sends *message*, and reads it back where the line echoes.
+  private def send(stream : ByteStream, message : Bytes, deadline : Float64) : Nil | ModbusError | Cancelled
+    if (trace = @trace)
+      trace.call(Direction::Sent, message)
+    end
+    stream.write(message, @timeout_ms)!
+    return nil unless @local_echo
+    echo = Bytes.new(message.size)
+    receive(stream, echo, 0, echo.size, deadline)!
+    @heard.clear
+    message.size.times do |i|
+      # Another device talked at the same time, or there is no echo here.
+      return invalid("the line did not echo what was sent") if echo[i] != message[i]
+    end
+    nil
+  end
+
+  private def hear(buffer : Bytes, from : Int32, count : Int32) : Nil
+    return if @trace.nil?
+    count.times { |i| @heard << buffer[from + i] }
+  end
+
+  private def attempt_ascii(stream : ByteStream, pdu : Bytes, unit : Int32) : Bytes | ModbusError | Cancelled
     wait_for_silence(stream)!
     deadline = now + @timeout_ms
-    stream.write(ascii_frame(@unit_id, pdu), @timeout_ms)!
+    send(stream, ascii_frame(unit, pdu), deadline)!
     # A colon starts the message, wherever it comes: what was before it is
     # noise, or a message cut short.
     digits = Bytes.new((MAX_PDU + 2) * 2)
@@ -250,7 +450,7 @@ pub class ModbusClient
       elsif char[0] == 13_u8 && filled >= 0
         receive(stream, char, 0, 1, deadline)!
         return invalid("ASCII line does not end in CR LF") if char[0] != 10_u8
-        return parse_ascii(digits[0, filled], @unit_id)
+        return parse_ascii(digits[0, filled], unit)
       elsif filled >= 0
         return invalid("ASCII response is too long") if filled == digits.size
         digits[filled] = char[0]
@@ -259,10 +459,10 @@ pub class ModbusClient
     end
   end
 
-  private def attempt_udp(stream : ByteStream, pdu : Bytes) : Bytes | ModbusError | Cancelled
+  private def attempt_udp(stream : ByteStream, pdu : Bytes, unit : Int32) : Bytes | ModbusError | Cancelled
     @transaction_id = (@transaction_id + 1) & 0xFFFF
     deadline = now + @timeout_ms
-    stream.write(frame(@transaction_id, @unit_id, pdu), @timeout_ms)!
+    send(stream, frame(@transaction_id, unit, pdu), deadline)!
     # One byte more than a message can have, to tell when one is too long.
     buffer = Bytes.new(HEADER_SIZE + MAX_PDU + 1)
     while true
@@ -271,10 +471,11 @@ pub class ModbusClient
       size = stream.read(buffer, left)
       return timed_out if size.is_a?(ModbusError) && size.kind == ErrorKind::Timeout
       return size unless size.is_a?(Int32)
+      hear(buffer, 0, size)
       header = parse_header(buffer[0, size])!
       # The answer to an earlier question, late or twice.
       next if header.transaction_id != @transaction_id
-      return invalid("unit id is #{header.unit_id}, not #{@unit_id}") if header.unit_id != @unit_id
+      return invalid("unit id is #{header.unit_id}, not #{unit}") if header.unit_id != unit
       return invalid("datagram is #{size} bytes, not #{HEADER_SIZE + header.pdu_size}") if size != HEADER_SIZE + header.pdu_size
       return buffer[HEADER_SIZE, header.pdu_size]
     end
@@ -318,6 +519,7 @@ pub class ModbusClient
       return timed_out if got.is_a?(ModbusError) && got.kind == ErrorKind::Timeout
       return got unless got.is_a?(Int32)
       return closed_error if got == 0
+      hear(buffer, filled, got)
       filled += got
     end
     nil

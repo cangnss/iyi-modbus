@@ -129,7 +129,7 @@ test "knows how long an RTU response is from its start" do
     end
     assert_eq whole.size, rtu_response_size(whole, filled).or_panic
   end
-  assert_error(ModbusError) { rtu_response_size(bytes("01 07 00"), 3) }
+  assert_error(ModbusError) { rtu_response_size(bytes("01 09 00"), 3) }
   assert_error(ModbusError) { rtu_response_size(bytes("01 03 FF"), 3) }
 end
 

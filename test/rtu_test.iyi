@@ -158,3 +158,19 @@ test "refuses ASCII messages that are wrong or never end" do
     assert_eq kind, assert_error(ModbusError) { client.read_holding_registers(0, 1) }.kind
   end
 end
+
+test "passes over the echo of an adapter that hears itself" do
+  request = "010300000001840a"
+  echo = Bytes.new(8) { |i| request[i * 2, 2].to_i(16).to_u8 }
+  line = Line.new([Bytes.new(echo.size + 7) { |i| i < 8 ? echo[i] : answer(42_u16)[i - 8] }, answer(42_u16)])
+  client = ModbusClient.new(line, Framing::Rtu, local_echo: true)
+  assert_eq [42_u16], client.read_holding_registers(0, 1).or_panic
+  # Without one, what comes first is not what was sent.
+  assert_eq ErrorKind::Timeout, assert_error(ModbusError) { ModbusClient.new(Line.new([answer(42_u16)]), Framing::Rtu, local_echo: true, timeout_ms: 50).read_holding_registers(0, 1) }.kind
+  assert_error(ModbusError) { client.read_holding_registers(0, 1) }
+  # Another device talked over the request: its last byte came back wrong.
+  mixed = Bytes.new(echo.size + 7) { |i| i < 7 ? echo[i] : i == 7 ? 0_u8 : answer(42_u16)[i - 8] }
+  error = assert_error(ModbusError) { ModbusClient.new(Line.new([mixed]), Framing::Rtu, local_echo: true).read_holding_registers(0, 1) }
+  assert_eq ErrorKind::Protocol, error.kind
+  assert_panics("only a serial line") { ModbusClient.new(line, local_echo: true) }
+end

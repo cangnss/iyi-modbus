@@ -1,5 +1,5 @@
-# The Modbus wire formats, TCP and RTU: building requests, reading responses, and the
-# one error type the package answers. No sockets here, so all of it can be
+# The Modbus wire formats: building requests, reading responses, and the one
+# error type the package answers. No sockets here, so all of it can be
 # tested against the bytes printed in the specification.
 #
 # A message (ADU) is a 7-byte MBAP header and a PDU:
@@ -29,6 +29,8 @@ pub MAX_READ_BITS       = 2000
 pub MAX_READ_REGISTERS  =  125
 pub MAX_WRITE_BITS      = 1968
 pub MAX_WRITE_REGISTERS =  123
+# The most registers one request may write while it also reads.
+pub MAX_READ_WRITE_REGISTERS = 121
 
 pub READ_COILS               =  1
 pub READ_DISCRETE_INPUTS     =  2
@@ -38,6 +40,16 @@ pub WRITE_SINGLE_COIL        =  5
 pub WRITE_SINGLE_REGISTER    =  6
 pub WRITE_MULTIPLE_COILS     = 15
 pub WRITE_MULTIPLE_REGISTERS = 16
+pub READ_EXCEPTION_STATUS    =  7
+pub DIAGNOSTICS              =  8
+pub COMM_EVENT_COUNTER       = 11
+pub COMM_EVENT_LOG           = 12
+pub REPORT_SERVER_ID         = 17
+pub READ_FILE_RECORD         = 20
+pub WRITE_FILE_RECORD        = 21
+pub MASK_WRITE_REGISTER      = 22
+pub READ_WRITE_REGISTERS     = 23
+pub READ_FIFO_QUEUE          = 24
 pub ENCAPSULATED             = 43
 # The kind of encapsulated request that reads a device's identification.
 pub DEVICE_IDENTIFICATION = 14
@@ -155,6 +167,62 @@ pub struct IdentificationPage
   end
 end
 
+# What `REPORT_SERVER_ID` answers. The specification leaves its form to the
+# maker: an id, then whether the device runs, then whatever else.
+pub struct ServerId
+  getter data : Bytes
+
+  def initialize(@data : Bytes)
+  end
+
+  # Whether the device runs, where it says so in the last byte, as most do;
+  # nil where that byte is neither yes (FF) nor no (00).
+  def running : Bool?
+    last = data[data.size - 1]
+    last == 255_u8 ? true : last == 0_u8 ? false : nil
+  end
+
+  # The bytes before that one as text, `?` for the unprintable.
+  def text : String
+    DeviceObject.new(0, running.nil? ? data : data[0, data.size - 1]).text
+  end
+end
+
+# How a device's serial line has been doing.
+pub struct EventLog
+  # Whether a command sent earlier is still being carried out.
+  getter busy : Bool
+  # Requests carried out without an exception.
+  getter events : Int32
+  # Messages handled since the counters were last cleared.
+  getter messages : Int32
+  # The newest first, in the specification's bit patterns.
+  getter log : Bytes
+
+  def initialize(@busy : Bool, @events : Int32, @messages : Int32, @log : Bytes)
+  end
+end
+
+# *count* records of 16 bits in a file, from *record* on.
+pub struct FileRange
+  getter file : Int32
+  getter record : Int32
+  getter count : Int32
+
+  def initialize(@file : Int32, @record : Int32, @count : Int32)
+  end
+end
+
+# *values* to write to a file, from *record* on.
+pub struct FileData
+  getter file : Int32
+  getter record : Int32
+  getter values : Array(UInt16)
+
+  def initialize(@file : Int32, @record : Int32, @values : Array(UInt16))
+  end
+end
+
 # The big-endian 16-bit number at *offset*.
 pub def read_u16(bytes : Bytes, offset : Int32) : Int32
   (bytes[offset].to_i32 << 8) | bytes[offset + 1].to_i32
@@ -261,15 +329,25 @@ private def hex_digit(char : UInt8) : Int32
 end
 
 # RTU says nowhere how long a response is. From the first *filled* bytes of
-# one, this is the least it can be: read until it has that many.
-pub def rtu_response_size(bytes : Bytes, filled : Int32) : Int32 | ModbusError
+# one, this is the least it can be: read until it has that many. *request* is
+# the PDU it answers, whose size an answer to a diagnostic echo has.
+pub def rtu_response_size(bytes : Bytes, filled : Int32, request : Bytes? = nil) : Int32 | ModbusError
   return 5 if filled < 2
   function = bytes[1].to_i32
   size = case function
-         when READ_COILS, READ_DISCRETE_INPUTS, READ_HOLDING_REGISTERS, READ_INPUT_REGISTERS
+         when READ_COILS, READ_DISCRETE_INPUTS, READ_HOLDING_REGISTERS, READ_INPUT_REGISTERS,
+              READ_WRITE_REGISTERS, REPORT_SERVER_ID, COMM_EVENT_LOG, READ_FILE_RECORD, WRITE_FILE_RECORD
            filled < 3 ? 5 : 5 + bytes[2].to_i32
-         when WRITE_SINGLE_COIL, WRITE_SINGLE_REGISTER, WRITE_MULTIPLE_COILS, WRITE_MULTIPLE_REGISTERS
+         when WRITE_SINGLE_COIL, WRITE_SINGLE_REGISTER, WRITE_MULTIPLE_COILS, WRITE_MULTIPLE_REGISTERS, COMM_EVENT_COUNTER
            8
+         when DIAGNOSTICS
+           request.nil? ? 8 : request.size + 3
+         when READ_EXCEPTION_STATUS
+           5
+         when MASK_WRITE_REGISTER
+           10
+         when READ_FIFO_QUEUE
+           filled < 4 ? 6 : 6 + read_u16(bytes, 2)
          when ENCAPSULATED
            identification_size(bytes, filled)
          else
@@ -288,6 +366,39 @@ private def identification_size(bytes : Bytes, filled : Int32) : Int32
     offset += 2 + bytes[offset + 1].to_i32
   end
   offset + 2
+end
+
+# How long an RTU request is, from its first *filled* bytes: the least it can
+# be, or nil for a function whose requests have no known form.
+pub def rtu_request_size(bytes : Bytes, filled : Int32) : Int32?
+  return 4 if filled < 2
+  case bytes[1].to_i32
+  when READ_COILS, READ_DISCRETE_INPUTS, READ_HOLDING_REGISTERS, READ_INPUT_REGISTERS, WRITE_SINGLE_COIL, WRITE_SINGLE_REGISTER
+    8
+  when WRITE_MULTIPLE_COILS, WRITE_MULTIPLE_REGISTERS
+    filled < 7 ? 9 : 9 + bytes[6].to_i32
+  when READ_EXCEPTION_STATUS, COMM_EVENT_COUNTER, COMM_EVENT_LOG, REPORT_SERVER_ID
+    4
+  when READ_FILE_RECORD, WRITE_FILE_RECORD
+    filled < 3 ? 5 : 5 + bytes[2].to_i32
+  when MASK_WRITE_REGISTER
+    10
+  when READ_WRITE_REGISTERS
+    filled < 11 ? 13 : 13 + bytes[10].to_i32
+  when READ_FIFO_QUEUE
+    6
+  else
+    nil
+  end
+end
+
+# Whether a response to *function* says how long it is, so that it can be
+# read from a line that marks no ends.
+pub def known_function?(function : Int32) : Bool
+  case function
+  when 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 15, 16, 17, 20, 21, 22, 23, 24, 43 then true
+  else                                                                         false
+  end
 end
 
 # The PDU of a whole RTU response from *unit_id*, its checksum checked.
@@ -384,6 +495,179 @@ pub def write_registers_request(address : Int32, values : Array(UInt16)) : Bytes
   pdu[5] = (values.size * 2).to_u8
   values.size.times { |i| write_u16(pdu, 6 + i * 2, values[i].to_i32) }
   pdu
+end
+
+# The PDU of a function that takes nothing: 7, 11, 12 and 17.
+pub def bare_request(function : Int32) : Bytes
+  Bytes.new(1, function.to_u8)
+end
+
+# The PDU setting the holding register at *address* to
+# `(value & and_mask) | (or_mask & ~and_mask)`, in one step on the device.
+pub def mask_write_request(address : Int32, and_mask : UInt16, or_mask : UInt16) : Bytes | ModbusError
+  check_range(address, 1, 1)!
+  pdu = Bytes.new(7)
+  pdu[0] = MASK_WRITE_REGISTER.to_u8
+  write_u16(pdu, 1, address)
+  write_u16(pdu, 3, and_mask.to_i32)
+  write_u16(pdu, 5, or_mask.to_i32)
+  pdu
+end
+
+# The PDU writing *values* from *write_address*, then reading *count*
+# registers from *read_address*.
+pub def read_write_request(read_address : Int32, count : Int32, write_address : Int32, values : Array(UInt16)) : Bytes | ModbusError
+  check_range(read_address, count, MAX_READ_REGISTERS)!
+  check_range(write_address, values.size, MAX_READ_WRITE_REGISTERS)!
+  pdu = Bytes.new(10 + values.size * 2)
+  pdu[0] = READ_WRITE_REGISTERS.to_u8
+  write_u16(pdu, 1, read_address)
+  write_u16(pdu, 3, count)
+  write_u16(pdu, 5, write_address)
+  write_u16(pdu, 7, values.size)
+  pdu[9] = (values.size * 2).to_u8
+  values.size.times { |i| write_u16(pdu, 10 + i * 2, values[i].to_i32) }
+  pdu
+end
+
+# The PDU of diagnostic *sub* with *data*.
+pub def diagnostic_request(sub : Int32, data : Array(UInt16)) : Bytes | ModbusError
+  return refused("diagnostic #{sub} is not 0 to 65535") if sub < 0 || sub > 65535
+  return refused("#{data.size} words of diagnostic data are not 1 to 125") if data.size < 1 || data.size > 125
+  pdu = Bytes.new(3 + data.size * 2)
+  pdu[0] = DIAGNOSTICS.to_u8
+  write_u16(pdu, 1, sub)
+  data.size.times { |i| write_u16(pdu, 3 + i * 2, data[i].to_i32) }
+  pdu
+end
+
+pub def fifo_request(address : Int32) : Bytes | ModbusError
+  check_range(address, 1, 1)!
+  pdu = Bytes.new(3)
+  pdu[0] = READ_FIFO_QUEUE.to_u8
+  write_u16(pdu, 1, address)
+  pdu
+end
+
+pub def read_file_request(ranges : Array(FileRange)) : Bytes | ModbusError
+  return refused("#{ranges.size} file ranges are not 1 to 35") if ranges.size < 1 || ranges.size > 35
+  answer = 2
+  ranges.each do |range|
+    check_file(range.file, range.record, range.count)!
+    answer += 2 + range.count * 2
+  end
+  return refused("the answer would not fit in one message") if answer > MAX_PDU
+  pdu = Bytes.new(2 + ranges.size * 7)
+  pdu[0] = READ_FILE_RECORD.to_u8
+  pdu[1] = (ranges.size * 7).to_u8
+  ranges.size.times do |i|
+    pdu[2 + i * 7] = 6_u8
+    write_u16(pdu, 3 + i * 7, ranges[i].file)
+    write_u16(pdu, 5 + i * 7, ranges[i].record)
+    write_u16(pdu, 7 + i * 7, ranges[i].count)
+  end
+  pdu
+end
+
+pub def write_file_request(parts : Array(FileData)) : Bytes | ModbusError
+  return refused("nothing to write") if parts.empty?
+  size = 2
+  parts.each do |part|
+    check_file(part.file, part.record, part.values.size)!
+    size += 7 + part.values.size * 2
+  end
+  return refused("#{size} bytes do not fit in one message") if size > MAX_PDU
+  pdu = Bytes.new(size)
+  pdu[0] = WRITE_FILE_RECORD.to_u8
+  pdu[1] = (size - 2).to_u8
+  offset = 2
+  parts.each do |part|
+    pdu[offset] = 6_u8
+    write_u16(pdu, offset + 1, part.file)
+    write_u16(pdu, offset + 3, part.record)
+    write_u16(pdu, offset + 5, part.values.size)
+    part.values.each_with_index { |value, i| write_u16(pdu, offset + 7 + i * 2, value.to_i32) }
+    offset += 7 + part.values.size * 2
+  end
+  pdu
+end
+
+private def check_file(file : Int32, record : Int32, count : Int32) : Nil | ModbusError
+  return refused("file #{file} is not 1 to 65535") if file < 1 || file > 65535
+  return refused("records #{record} to #{record + count - 1} are not in 0 to 9999") if record < 0 || record > 9999 || count < 1 || count > 10000 - record
+  nil
+end
+
+pub def parse_exception_status(pdu : Bytes) : UInt8 | ModbusError
+  check_function(pdu, READ_EXCEPTION_STATUS)!
+  return invalid("exception status is #{pdu.size} bytes, not 2") if pdu.size != 2
+  pdu[1]
+end
+
+# The data of a diagnostic's answer, which starts as the *request* did.
+pub def parse_diagnostic(pdu : Bytes, request : Bytes) : Array(UInt16) | ModbusError
+  check_function(pdu, DIAGNOSTICS)!
+  return invalid("diagnostic answer is #{pdu.size} bytes, not #{request.size}") if pdu.size != request.size
+  return invalid("answer is to another diagnostic") if pdu[1] != request[1] || pdu[2] != request[2]
+  Array(UInt16).new((pdu.size - 3) // 2) { |i| read_u16(pdu, 3 + i * 2).to_u16 }
+end
+
+pub def parse_event_counter(pdu : Bytes) : EventLog | ModbusError
+  check_function(pdu, COMM_EVENT_COUNTER)!
+  return invalid("event counter is #{pdu.size} bytes, not 5") if pdu.size != 5
+  EventLog.new(read_u16(pdu, 1) == 0xFFFF, read_u16(pdu, 3), 0, Bytes.new(0))
+end
+
+pub def parse_event_log(pdu : Bytes) : EventLog | ModbusError
+  check_function(pdu, COMM_EVENT_LOG)!
+  return invalid("event log is #{pdu.size} bytes") if pdu.size < 8 || pdu[1].to_i32 != pdu.size - 2
+  EventLog.new(read_u16(pdu, 2) == 0xFFFF, read_u16(pdu, 4), read_u16(pdu, 6), pdu[8, pdu.size - 8])
+end
+
+pub def parse_server_id(pdu : Bytes) : ServerId | ModbusError
+  check_function(pdu, REPORT_SERVER_ID)!
+  return invalid("server id is #{pdu.size} bytes") if pdu.size < 3 || pdu[1].to_i32 != pdu.size - 2
+  ServerId.new(pdu[2, pdu.size - 2])
+end
+
+pub def parse_fifo(pdu : Bytes) : Array(UInt16) | ModbusError
+  check_function(pdu, READ_FIFO_QUEUE)!
+  return invalid("queue is #{pdu.size} bytes") if pdu.size < 5
+  count = read_u16(pdu, 3)
+  return invalid("queue of #{count} in #{pdu.size} bytes") if read_u16(pdu, 1) != pdu.size - 3 || pdu.size != 5 + count * 2
+  Array(UInt16).new(count) { |i| read_u16(pdu, 5 + i * 2).to_u16 }
+end
+
+# The records of each of the *ranges* that were asked for.
+pub def parse_file_records(pdu : Bytes, ranges : Array(FileRange)) : Array(Array(UInt16)) | ModbusError
+  check_function(pdu, READ_FILE_RECORD)!
+  return invalid("file records are #{pdu.size} bytes") if pdu.size < 2 || pdu[1].to_i32 != pdu.size - 2
+  records = [] of Array(UInt16)
+  offset = 2
+  ranges.each do |range|
+    size = range.count * 2
+    return invalid("file records are cut short") if offset + 2 + size > pdu.size
+    if pdu[offset].to_i32 != size + 1 || pdu[offset + 1] != 6_u8
+      return invalid("file records are not the ones asked for")
+    end
+    start = offset + 2
+    records << Array(UInt16).new(range.count) { |i| read_u16(pdu, start + i * 2).to_u16 }
+    offset = start + size
+  end
+  return invalid("file records have bytes left over") if offset != pdu.size
+  records
+end
+
+# Checks an answer that repeats the whole request.
+pub def check_same(pdu : Bytes, request : Bytes) : Nil | ModbusError
+  check_function(pdu, request[0].to_i32)!
+  return invalid("response is #{pdu.size} bytes, not #{request.size}") if pdu.size != request.size
+  index = 0
+  while index < pdu.size
+    return invalid("response does not repeat the request") if pdu[index] != request[index]
+    index += 1
+  end
+  nil
 end
 
 # Checks that *pdu* answers *function*: nil when it does, the device's

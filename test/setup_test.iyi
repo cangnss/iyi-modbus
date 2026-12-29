@@ -1,0 +1,57 @@
+module test/setup_test
+
+import std/int
+import std/float
+import std/text
+import setup::{SetupError, set_up}
+import simulator::{ModbusSimulator}
+import values::{WordOrder, to_float32, to_int64, to_text}
+
+def problem(text : String) : String
+  assert_error(SetupError, text) { set_up(ModbusSimulator.new(nil), text) }.message
+end
+
+test "makes the devices a file describes" do
+  bus = ModbusSimulator.new(nil)
+  text = <<-JSON
+    {"devices": [
+      {"unit": 1, "identity": ["ACME", "PLC-1", "v3"], "coils": [{"address": 3, "value": true}],
+       "discrete": [{"address": 0, "value": true}], "input": [{"address": 1, "value": 235}, {"address": 2, "type": "int16", "value": -100}],
+       "holding": [{"address": 0, "type": "float32", "order": "CDAB", "value": 25.5}, {"address": 4, "type": "int64", "value": -2},
+                   {"address": 10, "type": "text", "registers": 8, "value": "SN-42"}],
+       "files": {"4": [1, 2, 3]}, "queues": {"1246": [440, 4740]}},
+      {"unit": 2, "size": 5}
+    ]}
+  JSON
+  result = set_up(bus, text)
+  assert result.nil?, result.is_a?(SetupError) ? result.message : ""
+  one = bus.devices[1]
+  assert_eq [true, true], [one.coils[3], one.discrete_inputs[0]]
+  assert_eq [235_u16, 65436_u16], one.input_registers[1, 2]
+  assert_eq 25.5_f32, to_float32(one.holding_registers, 0, WordOrder::CDAB).or_panic
+  assert_eq -2_i64, to_int64(one.holding_registers, 4).or_panic
+  assert_eq "SN-42", to_text(one.holding_registers, 10, 8).or_panic
+  assert_eq [1_u16, 2_u16, 3_u16], one.files[4]
+  assert_eq [440_u16, 4740_u16], one.queues[1246]
+  assert_eq "ACME", one.identity[0]
+  assert_eq 5, bus.devices[2].coils.size
+end
+
+test "says what is wrong with a file" do
+  assert_includes problem("{"), "not JSON"
+  assert_includes problem("[]"), "not an object"
+  assert_includes problem("{}"), "not a list"
+  assert_includes problem(%({"devices": []})), "no devices"
+  assert_includes problem(%({"devices": [{}]})), "unit"
+  assert_includes problem(%({"devices": [{"unit": 256}]})), "1 to 255"
+  assert_includes problem(%({"devices": [{"unit": 1}, {"unit": 1}]})), "twice"
+  assert_includes problem(%({"devices": [{"unit": 1, "colis": []}]})), "colis"
+  assert_includes problem(%({"devices": [{"unit": 1, "coils": [{"address": 0, "value": 1}]}]})), "true or false"
+  assert_includes problem(%({"devices": [{"unit": 1, "input": [{"address": 1000, "value": 1}]}]})), "0 to 999"
+  assert_includes problem(%({"devices": [{"unit": 1, "input": [{"address": 0, "value": 65536}]}]})), "fits in uint16"
+  assert_includes problem(%({"devices": [{"unit": 1, "input": [{"address": 0, "type": "int8", "value": 1}]}]})), "type"
+  assert_includes problem(%({"devices": [{"unit": 1, "input": [{"address": 999, "type": "int32", "value": 1}]}]})), "past the last"
+  assert_includes problem(%({"devices": [{"unit": 1, "input": [{"address": 0, "type": "text", "registers": 1, "value": "abc"}]}]})), "do not fit"
+  assert_includes problem(%({"devices": [{"unit": 1, "input": [{"address": 0, "type": "float32", "value": 1e39}]}]})), "float32"
+  assert_includes problem(%({"devices": [{"unit": 1, "queues": {"x": []}}]})), "not a number"
+end

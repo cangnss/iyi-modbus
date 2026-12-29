@@ -53,10 +53,12 @@ end
 test "answers 20000 random requests with a valid PDU" do
   random = Random.new(3_u64)
   device = ModbusSimulator.new(size: 100)
+  256.times { |i| device.device.files[i] = Array(UInt16).new(300) { |_| 0_u16 } }
+  40.times { |i| device.device.queues[i] = Array(UInt16).new(i) { |_| 0_u16 } }
   20000.times do
     request = noise(random, 1 + random.rand(20))
     if random.rand(4) > 0
-      request[0] = [1, 2, 3, 4, 5, 6, 15, 16, 43][random.rand(9)].to_u8
+      request[0] = [1, 2, 3, 4, 5, 6, 15, 16, 43, 7, 8, 11, 12, 17, 20, 21, 22, 23, 24][random.rand(19)].to_u8
       request[1] = 0_u8 if request.size > 1
       request[3] = 0_u8 if request.size > 3
     end

@@ -1,0 +1,429 @@
+# A Modbus device in memory: its tables, and its answer to every request.
+# It knows nothing of connections; `simulator` puts it on a network.
+module device
+
+import std/int
+import std/slice::{Bytes, Slice}
+import protocol::{COMM_EVENT_COUNTER, COMM_EVENT_LOG, DEVICE_IDENTIFICATION, DIAGNOSTICS, ENCAPSULATED}
+import protocol::{MASK_WRITE_REGISTER, READ_EXCEPTION_STATUS, READ_FIFO_QUEUE, READ_FILE_RECORD, READ_WRITE_REGISTERS}
+import protocol::{MAX_PDU, MAX_READ_BITS, MAX_READ_REGISTERS, MAX_READ_WRITE_REGISTERS, MAX_WRITE_BITS, MAX_WRITE_REGISTERS}
+import protocol::{READ_COILS, READ_DISCRETE_INPUTS, READ_HOLDING_REGISTERS, READ_INPUT_REGISTERS, REPORT_SERVER_ID}
+import protocol::{WRITE_FILE_RECORD, WRITE_MULTIPLE_COILS, WRITE_MULTIPLE_REGISTERS, WRITE_SINGLE_COIL, WRITE_SINGLE_REGISTER}
+import protocol::{pack_bits, read_u16, unpack_bits, write_u16}
+
+# The most the event log keeps, per the specification.
+LOG_SIZE = 64
+
+pub class ModbusDevice
+  getter coils : Array(Bool)
+  getter discrete_inputs : Array(Bool)
+  getter holding_registers : Array(UInt16)
+  getter input_registers : Array(UInt16)
+  # What it says it is: vendor, product code, revision, and on through the
+  # named objects of the specification.
+  property identity : Array(String)
+  # The eight coils function 7 reads, as the maker chose them.
+  property exception_status : UInt8
+  property diagnostic_register : UInt16
+  # The files of functions 20 and 21, by number. Only those put here exist.
+  getter files : Hash(Int32, Array(UInt16))
+  # The queues of function 24, by the address of their first register.
+  getter queues : Hash(Int32, Array(UInt16))
+  # Functions of the maker's own, by number: each is given the request's PDU
+  # and answers the response's.
+  getter functions : Hash(Int32, Proc(Bytes, Bytes))
+  # Whether it was told only to listen (diagnostic 4): it then answers
+  # nothing until diagnostic 1 restarts it.
+  getter listen_only : Bool
+  # Messages seen on the line, damaged ones, exceptions answered, messages
+  # for this device, and ones it did not answer.
+  getter bus_messages : Int32
+  getter bus_errors : Int32
+  getter exceptions : Int32
+  getter messages : Int32
+  getter unanswered : Int32
+  # Requests carried out without an exception.
+  getter events : Int32
+  @log : Array(UInt8)
+
+  # Each table holds *size* items.
+  def initialize(size : Int32 = 1000)
+    raise "size #{size} is not 1 to 65536" if size < 1 || size > 65536
+    @coils = Array(Bool).new(size) { |_| false }
+    @discrete_inputs = Array(Bool).new(size) { |_| false }
+    @holding_registers = Array(UInt16).new(size) { |_| 0_u16 }
+    @input_registers = Array(UInt16).new(size) { |_| 0_u16 }
+    @identity = ["iyi-modbus", "SIMULATOR", "0.3.0"]
+    @exception_status = 0_u8
+    @diagnostic_register = 0_u16
+    @files = {} of Int32 => Array(UInt16)
+    @queues = {} of Int32 => Array(UInt16)
+    @functions = {} of Int32 => Proc(Bytes, Bytes)
+    @listen_only = false
+    @bus_messages = 0
+    @bus_errors = 0
+    @exceptions = 0
+    @messages = 0
+    @unanswered = 0
+    @events = 0
+    @log = [] of UInt8
+  end
+
+  # Notes a message on the line that was damaged.
+  def bus_error : Nil
+    @bus_errors += 1
+  end
+
+  # Notes a message on the line that was for another device.
+  def overheard : Nil
+    @bus_messages += 1
+  end
+
+  # What it answers to the request *pdu*, counted as a device counts, or nil
+  # for nothing: to a *broadcast*, and while it only listens.
+  def answer(pdu : Bytes, *, broadcast : Bool = false) : Bytes?
+    @bus_messages += 1
+    @messages += 1
+    listening = @listen_only
+    # Listening, the one thing it does is come back.
+    restart = pdu.size == 5 && pdu[0].to_i32 == DIAGNOSTICS && read_u16(pdu, 1) == 1
+    if listening && !restart
+      @unanswered += 1
+      note(0xA0)
+      return nil
+    end
+    note(0x80 | (broadcast ? 0x40 : 0))
+    response = respond(pdu)
+    function = pdu.size == 0 ? 0 : pdu[0].to_i32
+    refused = response[0].to_i32 != function
+    if refused
+      @exceptions += 1
+      note(0x41)
+    else
+      @events += 1 unless function == COMM_EVENT_COUNTER || function == COMM_EVENT_LOG
+      note(0x40)
+    end
+    if broadcast || listening || @listen_only
+      @unanswered += 1
+      return nil
+    end
+    response
+  end
+
+  private def note(event : Int32) : Nil
+    @log.unshift(event.to_u8)
+    @log.pop if @log.size > LOG_SIZE
+  end
+
+  # The response PDU to the request *pdu*. Requests come from outside, so
+  # every size and address is checked before it is used.
+  def respond(pdu : Bytes) : Bytes
+    return exception(0, 1) if pdu.size == 0
+    function = pdu[0].to_i32
+    if (own = @functions[function]?)
+      response = own.call(pdu)
+      return response.size < 1 || response.size > MAX_PDU ? exception(function, 4) : response
+    end
+    case function
+    when READ_COILS               then send_bits(pdu, @coils)
+    when READ_DISCRETE_INPUTS     then send_bits(pdu, @discrete_inputs)
+    when READ_HOLDING_REGISTERS   then send_registers(pdu, @holding_registers)
+    when READ_INPUT_REGISTERS     then send_registers(pdu, @input_registers)
+    when WRITE_SINGLE_COIL        then take_coil(pdu)
+    when WRITE_SINGLE_REGISTER    then take_register(pdu)
+    when WRITE_MULTIPLE_COILS     then take_coils(pdu)
+    when WRITE_MULTIPLE_REGISTERS then take_registers(pdu)
+    when MASK_WRITE_REGISTER      then mask_register(pdu)
+    when READ_WRITE_REGISTERS     then read_write(pdu)
+    when READ_EXCEPTION_STATUS    then bare?(pdu) ? bytes([function, @exception_status.to_i32]) : exception(function, 3)
+    when DIAGNOSTICS              then diagnose(pdu)
+    when COMM_EVENT_COUNTER       then bare?(pdu) ? bytes([function, 0, 0, high(@events), low(@events)]) : exception(function, 3)
+    when COMM_EVENT_LOG           then bare?(pdu) ? event_log : exception(function, 3)
+    when REPORT_SERVER_ID         then bare?(pdu) ? server_id : exception(function, 3)
+    when READ_FILE_RECORD         then send_files(pdu)
+    when WRITE_FILE_RECORD        then take_files(pdu)
+    when READ_FIFO_QUEUE          then send_queue(pdu)
+    when ENCAPSULATED             then identify(pdu)
+    else                               exception(function, 1)
+    end
+  end
+
+  private def bare?(pdu : Bytes) : Bool
+    pdu.size == 1
+  end
+
+  private def high(number : Int32) : Int32
+    (number >> 8) & 0xFF
+  end
+
+  private def low(number : Int32) : Int32
+    number & 0xFF
+  end
+
+  private def bytes(numbers : Array(Int32)) : Bytes
+    Bytes.new(numbers.size) { |i| numbers[i].to_u8 }
+  end
+
+  private def event_log : Bytes
+    answer = [COMM_EVENT_LOG, 6 + @log.size, 0, 0, high(@events), low(@events), high(@messages), low(@messages)]
+    @log.each { |event| answer << event.to_i32 }
+    bytes(answer)
+  end
+
+  # The identity's texts joined by dashes, then FF: it runs.
+  private def server_id : Bytes
+    text = @identity.join("-")
+    size = text.bytesize > 249 ? 249 : text.bytesize
+    answer = [REPORT_SERVER_ID, size + 1]
+    size.times { |i| answer << text.byte_at(i).to_i32 }
+    answer << 255
+    bytes(answer)
+  end
+
+  private def diagnose(pdu : Bytes) : Bytes
+    return exception(DIAGNOSTICS, 3) if pdu.size < 5 || pdu.size % 2 == 0
+    sub = read_u16(pdu, 1)
+    return pdu if sub == 0
+    data = read_u16(pdu, 3)
+    return exception(DIAGNOSTICS, 3) if pdu.size != 5 || (data != 0 && !(sub == 1 && data == 0xFF00))
+    case sub
+    when 1
+      clear_counters
+      @listen_only = false
+      # The log outlives a restart unless FF00 asks for it to go.
+      @log.clear if data == 0xFF00
+      note(0)
+      pdu
+    when 2 then diagnostic(pdu, @diagnostic_register.to_i32)
+    when 4
+      @listen_only = true
+      note(4)
+      pdu
+    when 10
+      clear_counters
+      @diagnostic_register = 0_u16
+      pdu
+    when 11 then diagnostic(pdu, @bus_messages)
+    when 12 then diagnostic(pdu, @bus_errors)
+    when 13 then diagnostic(pdu, @exceptions)
+    when 14 then diagnostic(pdu, @messages)
+    when 15 then diagnostic(pdu, @unanswered)
+      # It never answers that it is busy, nor loses characters.
+    when 16, 17, 18 then diagnostic(pdu, 0)
+    when 20         then pdu
+    else                 exception(DIAGNOSTICS, 1)
+    end
+  end
+
+  private def clear_counters : Nil
+    @bus_messages = 0
+    @bus_errors = 0
+    @exceptions = 0
+    @messages = 0
+    @unanswered = 0
+    @events = 0
+  end
+
+  private def diagnostic(pdu : Bytes, number : Int32) : Bytes
+    answer = Bytes.new(5) { |i| pdu[i] }
+    write_u16(answer, 3, number)
+    answer
+  end
+
+  private def mask_register(pdu : Bytes) : Bytes
+    return exception(MASK_WRITE_REGISTER, 3) if pdu.size != 7
+    address = read_u16(pdu, 1)
+    return exception(MASK_WRITE_REGISTER, 2) if address >= @holding_registers.size
+    keep = read_u16(pdu, 3)
+    @holding_registers[address] = ((@holding_registers[address].to_i32 & keep) | (read_u16(pdu, 5) & (keep ^ 0xFFFF))).to_u16
+    pdu
+  end
+
+  # Writes first, then reads, as the specification has it.
+  private def read_write(pdu : Bytes) : Bytes
+    return exception(READ_WRITE_REGISTERS, 3) if pdu.size < 10
+    address = read_u16(pdu, 1)
+    count = read_u16(pdu, 3)
+    target = read_u16(pdu, 5)
+    written = read_u16(pdu, 7)
+    if count < 1 || count > MAX_READ_REGISTERS || written < 1 || written > MAX_READ_WRITE_REGISTERS ||
+       pdu[9].to_i32 != written * 2 || pdu.size != 10 + written * 2
+      return exception(READ_WRITE_REGISTERS, 3)
+    end
+    if address + count > @holding_registers.size || target + written > @holding_registers.size
+      return exception(READ_WRITE_REGISTERS, 2)
+    end
+    written.times { |i| @holding_registers[target + i] = read_u16(pdu, 10 + i * 2).to_u16 }
+    answer = Bytes.new(2 + count * 2)
+    answer[0] = pdu[0]
+    answer[1] = (count * 2).to_u8
+    count.times { |i| write_u16(answer, 2 + i * 2, @holding_registers[address + i].to_i32) }
+    answer
+  end
+
+  private def send_queue(pdu : Bytes) : Bytes
+    return exception(READ_FIFO_QUEUE, 3) if pdu.size != 3
+    queue = @queues[read_u16(pdu, 1)]?
+    return exception(READ_FIFO_QUEUE, 2) if queue.nil?
+    return exception(READ_FIFO_QUEUE, 3) if queue.size > 31
+    answer = Bytes.new(5 + queue.size * 2)
+    answer[0] = pdu[0]
+    write_u16(answer, 1, 2 + queue.size * 2)
+    write_u16(answer, 3, queue.size)
+    queue.each_with_index { |value, i| write_u16(answer, 5 + i * 2, value.to_i32) }
+    answer
+  end
+
+  private def send_files(pdu : Bytes) : Bytes
+    return exception(READ_FILE_RECORD, 3) if pdu.size < 9 || pdu[1].to_i32 != pdu.size - 2 || (pdu.size - 2) % 7 != 0
+    answer = [READ_FILE_RECORD, 0]
+    offset = 2
+    while offset < pdu.size
+      return exception(READ_FILE_RECORD, 2) if pdu[offset] != 6_u8
+      file = @files[read_u16(pdu, offset + 1)]?
+      record = read_u16(pdu, offset + 3)
+      count = read_u16(pdu, offset + 5)
+      return exception(READ_FILE_RECORD, 2) if file.nil? || record + count > file.size
+      return exception(READ_FILE_RECORD, 3) if count < 1 || answer.size + 2 + count * 2 > MAX_PDU
+      answer << count * 2 + 1 << 6
+      count.times { |i| answer << high(file[record + i].to_i32) << low(file[record + i].to_i32) }
+      offset += 7
+    end
+    answer[1] = answer.size - 2
+    bytes(answer)
+  end
+
+  # Every part is checked before the first is written.
+  private def take_files(pdu : Bytes) : Bytes
+    return exception(WRITE_FILE_RECORD, 3) if pdu.size < 11 || pdu[1].to_i32 != pdu.size - 2
+    2.times do |pass|
+      offset = 2
+      while offset < pdu.size
+        return exception(WRITE_FILE_RECORD, 3) if offset + 7 > pdu.size
+        return exception(WRITE_FILE_RECORD, 2) if pdu[offset] != 6_u8
+        file = @files[read_u16(pdu, offset + 1)]?
+        record = read_u16(pdu, offset + 3)
+        count = read_u16(pdu, offset + 5)
+        return exception(WRITE_FILE_RECORD, 3) if count < 1 || offset + 7 + count * 2 > pdu.size
+        return exception(WRITE_FILE_RECORD, 2) if file.nil? || record + count > file.size
+        start = offset + 7
+        count.times { |i| file[record + i] = read_u16(pdu, start + i * 2).to_u16 } if pass == 1
+        offset = start + count * 2
+      end
+    end
+    pdu
+  end
+
+  # As many of the objects asked for as fit in one PDU.
+  private def identify(pdu : Bytes) : Bytes
+    return exception(ENCAPSULATED, 1) if pdu.size < 2 || pdu[1].to_i32 != DEVICE_IDENTIFICATION
+    return exception(ENCAPSULATED, 3) if pdu.size != 4 || pdu[2] < 1_u8 || pdu[2] > 3_u8
+    last = pdu[2] == 1_u8 ? 3 : @identity.size
+    last = @identity.size if @identity.size < last
+    id = pdu[3].to_i32
+    return exception(ENCAPSULATED, 2) if id >= last
+    body = [] of UInt8
+    count = 0
+    while id < last
+      text = @identity[id]
+      size = text.bytesize > 244 ? 244 : text.bytesize
+      break if 7 + body.size + 2 + size > MAX_PDU
+      body << id.to_u8 << size.to_u8
+      size.times { |i| body << text.byte_at(i) }
+      count += 1
+      id += 1
+    end
+    more = id < last
+    answer = Bytes.new(7 + body.size)
+    answer[0] = pdu[0]
+    answer[1] = pdu[1]
+    answer[2] = pdu[2]
+    answer[3] = 2_u8
+    answer[4] = more ? 0xFF_u8 : 0_u8
+    answer[5] = more ? id.to_u8 : 0_u8
+    answer[6] = count.to_u8
+    body.size.times { |i| answer[7 + i] = body[i] }
+    answer
+  end
+
+  private def send_bits(pdu : Bytes, table : Array(Bool)) : Bytes
+    function = pdu[0].to_i32
+    return exception(function, 3) if pdu.size != 5
+    address = read_u16(pdu, 1)
+    count = read_u16(pdu, 3)
+    return exception(function, 3) if count < 1 || count > MAX_READ_BITS
+    return exception(function, 2) if address + count > table.size
+    packed = pack_bits(Array(Bool).new(count) { |i| table[address + i] })
+    answer = Bytes.new(2 + packed.size)
+    answer[0] = pdu[0]
+    answer[1] = packed.size.to_u8
+    packed.size.times { |i| answer[2 + i] = packed[i] }
+    answer
+  end
+
+  private def send_registers(pdu : Bytes, table : Array(UInt16)) : Bytes
+    function = pdu[0].to_i32
+    return exception(function, 3) if pdu.size != 5
+    address = read_u16(pdu, 1)
+    count = read_u16(pdu, 3)
+    return exception(function, 3) if count < 1 || count > MAX_READ_REGISTERS
+    return exception(function, 2) if address + count > table.size
+    answer = Bytes.new(2 + count * 2)
+    answer[0] = pdu[0]
+    answer[1] = (count * 2).to_u8
+    count.times { |i| write_u16(answer, 2 + i * 2, table[address + i].to_i32) }
+    answer
+  end
+
+  private def take_coil(pdu : Bytes) : Bytes
+    return exception(WRITE_SINGLE_COIL, 3) if pdu.size != 5
+    address = read_u16(pdu, 1)
+    value = read_u16(pdu, 3)
+    return exception(WRITE_SINGLE_COIL, 3) if value != 0 && value != 0xFF00
+    return exception(WRITE_SINGLE_COIL, 2) if address >= @coils.size
+    @coils[address] = value != 0
+    pdu
+  end
+
+  private def take_register(pdu : Bytes) : Bytes
+    return exception(WRITE_SINGLE_REGISTER, 3) if pdu.size != 5
+    address = read_u16(pdu, 1)
+    return exception(WRITE_SINGLE_REGISTER, 2) if address >= @holding_registers.size
+    @holding_registers[address] = read_u16(pdu, 3).to_u16
+    pdu
+  end
+
+  private def take_coils(pdu : Bytes) : Bytes
+    return exception(WRITE_MULTIPLE_COILS, 3) if pdu.size < 6
+    address = read_u16(pdu, 1)
+    count = read_u16(pdu, 3)
+    size = (count + 7) // 8
+    if count < 1 || count > MAX_WRITE_BITS || pdu[5].to_i32 != size || pdu.size != 6 + size
+      return exception(WRITE_MULTIPLE_COILS, 3)
+    end
+    return exception(WRITE_MULTIPLE_COILS, 2) if address + count > @coils.size
+    values = unpack_bits(pdu, 6, count)
+    count.times { |i| @coils[address + i] = values[i] }
+    pdu[0, 5]
+  end
+
+  private def take_registers(pdu : Bytes) : Bytes
+    return exception(WRITE_MULTIPLE_REGISTERS, 3) if pdu.size < 6
+    address = read_u16(pdu, 1)
+    count = read_u16(pdu, 3)
+    size = count * 2
+    if count < 1 || count > MAX_WRITE_REGISTERS || pdu[5].to_i32 != size || pdu.size != 6 + size
+      return exception(WRITE_MULTIPLE_REGISTERS, 3)
+    end
+    return exception(WRITE_MULTIPLE_REGISTERS, 2) if address + count > @holding_registers.size
+    count.times { |i| @holding_registers[address + i] = read_u16(pdu, 6 + i * 2).to_u16 }
+    pdu[0, 5]
+  end
+
+  private def exception(function : Int32, code : Int32) : Bytes
+    answer = Bytes.new(2)
+    answer[0] = ((function | 0x80) & 0xFF).to_u8
+    answer[1] = code.to_u8
+    answer
+  end
+end

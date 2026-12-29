@@ -4,14 +4,16 @@
     python3 interop/check.py
 
 Our client talks to pymodbus servers over TCP, UDP, TLS, RTU and ASCII over TCP, and
-both on a serial line (a pair of pseudo-terminals), then a pymodbus client to our simulator. Needs
+both on a serial line (a pair of pseudo-terminals), then pymodbus clients to our
+simulator over all of the same. Needs
 openssl for the certificates, which are made fresh and thrown away.
 """
 import asyncio, os, pathlib, pty, select, socket, ssl, subprocess, sys, tempfile, threading, time, tty
 
-from pymodbus.client import ModbusTcpClient
+from pymodbus.client import ModbusSerialClient, ModbusTcpClient, ModbusTlsClient, ModbusUdpClient
 from pymodbus.datastore import ModbusDeviceContext, ModbusSequentialDataBlock, ModbusServerContext
 from pymodbus import FramerType, ModbusDeviceIdentification
+from pymodbus.pdu.other_message import FileRecord
 from pymodbus.server import StartAsyncSerialServer, StartAsyncTcpServer, StartAsyncTlsServer, StartAsyncUdpServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -224,29 +226,98 @@ def our_client(folder):
         print(f"ok - refuses {reason}: {done.stderr.strip()[:110]}")
 
 
+SETUP = """{"devices": [
+  {"unit": 1, "identity": ["iyi-modbus", "SIMULATOR", "v9"], "discrete": [{"address": 2, "value": true}],
+   "input": [{"address": 1, "value": 235}, {"address": 2, "value": 480}, {"address": 10, "type": "float64", "order": "CDAB", "value": -118.625}],
+   "files": {"4": [10, 11, 12, 13, 14, 15]}, "queues": {"1246": [440, 4740]}},
+  {"unit": 17, "holding": [{"address": 0, "value": 1717}]}
+]}"""
+
+
+def asks_everything(client, on_line):
+    """Every function pymodbus has, asked of our simulator."""
+    one = {"device_id": 1}
+    assert client.connect()
+    assert client.read_input_registers(1, count=2, **one).registers == [235, 480]
+    double = client.read_input_registers(10, count=4, **one).registers
+    assert client.convert_from_registers(double, client.DATATYPE.FLOAT64, word_order="little") == -118.625
+    assert not client.write_register(5, 4321, **one).isError()
+    assert not client.write_registers(6, [1, 65535], **one).isError()
+    assert client.read_holding_registers(5, count=3, **one).registers == [4321, 1, 65535]
+    assert not client.write_coil(3, True, **one).isError()
+    assert not client.write_coils(4, [False, True] * 6, **one).isError()
+    assert client.read_coils(3, count=13, **one).bits[:13] == [True] + [False, True] * 6
+    assert client.read_discrete_inputs(0, count=9, **one).bits[:9] == [False, False, True] + [False] * 6
+    assert len(client.read_holding_registers(0, count=125, **one).registers) == 125
+    assert client.read_holding_registers(999, count=2, **one).exception_code == 2
+    assert not client.mask_write_register(address=5, and_mask=0xF0F0, or_mask=0x0A0A, **one).isError()
+    assert client.read_holding_registers(5, **one).registers == [(4321 & 0xF0F0) | 0x0A0A]
+    both = client.readwrite_registers(read_address=20, read_count=3, write_address=21, values=[8, 9], **one)
+    assert both.registers == [0, 8, 9]
+    assert client.read_exception_status(**one).status == 0
+    assert client.diag_query_data(b"\xa5\x37", **one).message == b"\xa5\x37"
+    assert client.diag_read_diagnostic_register(**one).message == b"\0\0"
+    assert client.diag_read_bus_exception_error_count(**one).message == b"\0\x01"
+    assert client.diag_read_device_message_count(**one).message > b"\0\x0a"
+    for ask in (client.diag_read_bus_message_count, client.diag_read_bus_comm_error_count, client.diag_read_device_no_response_count,
+                client.diag_read_device_nak_count, client.diag_read_device_busy_count, client.diag_read_bus_char_overrun_count,
+                client.diag_clear_counters, client.diag_clear_overrun_counter):
+        assert not ask(**one).isError(), ask
+    counter = client.diag_get_comm_event_counter(**one)
+    assert counter.status and counter.count == 2, counter
+    log = client.diag_get_comm_event_log(**one)
+    assert log.status and log.event_count == 2 and len(log.events) > 40, log
+    assert client.report_device_id(**one).identifier == b"iyi-modbus-SIMULATOR-v9"
+    assert client.read_device_information(**one).information == {0: b"iyi-modbus", 1: b"SIMULATOR", 2: b"v9"}
+    assert client.read_fifo_queue(address=1246, **one).values == [440, 4740]
+    write = [FileRecord(file_number=4, record_number=2, record_data=b"\x12\x34\x56\x78")]
+    assert not client.write_file_record(write, **one).isError()
+    read = [FileRecord(file_number=4, record_number=1, record_length=6), FileRecord(file_number=4, record_number=5, record_length=2)]
+    assert [r.record_data for r in client.read_file_record(read, **one).records] == [b"\0\x0b\x12\x34\x56\x78", b"\0\x0f"]
+    assert client.read_holding_registers(0, device_id=17).registers == [1717]
+    if on_line:
+        client.write_register(30, 77, device_id=0, no_response_expected=True)
+        time.sleep(0.1)
+        assert [client.read_holding_registers(30, device_id=unit).registers for unit in (1, 17)] == [[77], [77]]
+    else:
+        assert client.read_holding_registers(0, device_id=9).exception_code == 11
+    client.close()
+
+
 def our_simulator(folder):
-    port = free_port()
-    process = subprocess.Popen([f"{folder}/modbus", "simulate", "--port", str(port)], stdout=subprocess.DEVNULL)
-    try:
-        wait_for(port)
-        client = ModbusTcpClient("127.0.0.1", port=port, timeout=2, retries=0)
-        assert client.connect()
-        assert client.read_input_registers(1, count=2).registers == [235, 480]
-        assert not client.write_register(5, 4321).isError()
-        assert not client.write_registers(6, [1, 65535]).isError()
-        assert client.read_holding_registers(5, count=3).registers == [4321, 1, 65535]
-        assert not client.write_coil(3, True).isError()
-        assert not client.write_coils(4, [False, True] * 6).isError()
-        assert client.read_coils(3, count=13).bits[:13] == [True] + [False, True] * 6
-        assert client.read_discrete_inputs(0, count=9).bits[:9] == [False] * 9
-        assert len(client.read_holding_registers(0, count=125).registers) == 125
-        assert client.read_holding_registers(999, count=2).exception_code == 2
-        assert client.report_device_id().exception_code == 1
-        assert client.read_device_information().information == {0: b"iyi-modbus", 1: b"SIMULATOR", 2: b"0.2.0"}
-        client.close()
-    finally:
-        process.kill()
-    print("ok - a pymodbus client agrees with this simulator")
+    setup = pathlib.Path(folder, "setup.json")
+    setup.write_text(SETUP)
+
+    def simulated(name, make, *words, on_line=False, listens=True):
+        port = free_port()
+        process = subprocess.Popen([f"{folder}/modbus", "simulate", "--setup", str(setup), "--port", str(port), *words],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            wait_for(port) if listens else time.sleep(1)
+            asks_everything(make(port), on_line)
+        except BaseException:
+            process.kill()
+            print(process.stderr.read(), file=sys.stderr)
+            raise
+        finally:
+            process.kill()
+        print(f"ok - a pymodbus client agrees with this simulator over {name}")
+
+    quick = {"timeout": 2, "retries": 0}
+    simulated("tcp", lambda port: ModbusTcpClient("127.0.0.1", port=port, **quick))
+    simulated("rtu", lambda port: ModbusTcpClient("127.0.0.1", port=port, framer=FramerType.RTU, **quick), "--rtu", on_line=True)
+    simulated("ascii", lambda port: ModbusTcpClient("127.0.0.1", port=port, framer=FramerType.ASCII, **quick), "--ascii", on_line=True)
+    simulated("udp", lambda port: ModbusUdpClient("127.0.0.1", port=port, **quick), "--udp", listens=False)
+
+    context = ssl.create_default_context(cafile=f"{folder}/ca.pem")
+    context.load_cert_chain(f"{folder}/client.pem", f"{folder}/client.key")
+    server = ["--tls", "--cert", f"{folder}/server.pem", "--key", f"{folder}/server.key", "--ca", f"{folder}/ca.pem"]
+    simulated("tls", lambda port: ModbusTlsClient("localhost", port=port, sslctx=context, **quick), *server)
+
+    for name, framer, words in (("a serial line, rtu", FramerType.RTU, []), ("a serial line, ascii", FramerType.ASCII, ["--ascii"])):
+        theirs, ours = serial_line()
+        simulated(name, lambda port: ModbusSerialClient(theirs, framer=framer, baudrate=19200, **quick),
+                  "--serial", ours, "--baud", "19200", *words, on_line=True, listens=False)
 
 
 def command_line(folder):
@@ -266,12 +337,13 @@ def command_line(folder):
                   ["read", "holding", "0", "1", "--serial", "/dev/x", "--parity", "odd-ish"],
                   ["read", "holding", "0", "1", "--serial", "/dev/x", "--tls"], ["identify", "extra"],
                   ["read", "holding", "0", "1", "--udp", "--ascii"], ["read", "holding", "0", "1", "--data-bits", "9", "--serial", "/dev/x"],
-                  ["simulate", "extra"], []):
+                  ["simulate", "extra"], [], ["simulate", "--tls"], ["simulate", "--setup", "/no/such/file"], ["simulate", "--serial", "/dev/no-such"],
+                  ["read", "holding", "0", "1", "--web", "80"], ["read", "holding", "0", "1", "--echo"]):
         assert run(*words).returncode == 2, words
     assert run("--help").returncode == 0
     lost = run("read", "holding", "0", "1", "--port", str(free_port()))
     assert lost.returncode == 1 and "connection refused" in lost.stderr, lost.stderr
-    print("ok - the command line refuses 26 mistakes and reports a missing device")
+    print("ok - the command line refuses 31 mistakes and reports a missing device")
 
 
 with tempfile.TemporaryDirectory() as folder:

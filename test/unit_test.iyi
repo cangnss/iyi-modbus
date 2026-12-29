@@ -1,0 +1,142 @@
+# Every function, over every framing the simulator speaks on a connection;
+# several devices on one; broadcasts, echoes and the trace.
+module test/unit_test
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/text
+import client::{Direction, ModbusClient}
+import protocol::{ErrorKind, FileData, FileRange, Framing, ModbusError}
+import simulator::{Exchange, Fault, ModbusSimulator}
+import stream::{TcpDialer}
+
+def with_device(framing : Framing, &block : ModbusClient, ModbusSimulator -> _) : Nil
+  device = ModbusSimulator.new(framing: framing)
+  client = ModbusClient.new(TcpDialer.new("127.0.0.1", device.port), framing, timeout_ms: 500, allow_writes: true)
+  group do |g|
+    g.spawn(unit: :same) do
+      device.serve
+      0
+    end
+    block.call(client, device)
+    client.close
+    device.close
+    0
+  end
+end
+
+[Framing::Tcp, Framing::Rtu, Framing::Ascii].each do |framing|
+  test "carries every function over #{framing}" do
+    with_device(framing) do |client, device|
+      own = device.device
+      own.exception_status = 5_u8
+      own.queues[7] = [1_u16, 2_u16, 3_u16]
+      own.files[4] = Array(UInt16).new(20) { |i| i.to_u16 }
+      own.functions[100] = ->(request : Bytes) { Bytes.new(4) { |i| i == 0 ? 100_u8 : i.to_u8 } }
+      client.write_coils(0, [true, false, true]).or_panic
+      client.write_coil(1, true).or_panic
+      assert_eq [true, true, true, false], client.read_coils(0, 4).or_panic
+      assert_eq [false], client.read_discrete_inputs(0, 1).or_panic
+      client.write_registers(0, [1_u16, 2_u16]).or_panic
+      client.write_register(2, 0x12_u16).or_panic
+      client.mask_write_register(2, 0xF2_u16, 0x25_u16).or_panic
+      assert_eq [1_u16, 2_u16, 0x17_u16], client.read_holding_registers(0, 3).or_panic
+      assert_eq [0_u16], client.read_input_registers(0, 1).or_panic
+      assert_eq [2_u16, 9_u16], client.read_write_registers(1, 2, 2, [9_u16]).or_panic
+      assert_eq 5_u8, client.read_exception_status.or_panic
+      assert_eq [7_u16, 8_u16], client.diagnose(0, [7_u16, 8_u16]).or_panic
+      assert_eq [0_u16], client.diagnose(13).or_panic
+      assert client.read_event_counter.or_panic.events > 8, "events"
+      assert client.read_event_log.or_panic.log.size > 8, "log"
+      assert_includes client.report_server_id.or_panic.text, "SIMULATOR"
+      assert_eq 3, client.identify.or_panic.size
+      assert_eq [[4_u16, 5_u16], [0_u16]], client.read_file_records([FileRange.new(4, 4, 2), FileRange.new(4, 0, 1)]).or_panic
+      client.write_file_records([FileData.new(4, 0, [77_u16])]).or_panic
+      assert_eq 77_u16, own.files[4][0]
+      assert_eq [1_u16, 2_u16, 3_u16], client.read_fifo_queue(7).or_panic
+      assert_eq "64010203", client.request(Bytes.new(1, 100_u8)).or_panic.hexstring
+      assert_eq 1, assert_error(ModbusError) { client.request(Bytes.new(3, 101_u8)) }.exception_code
+      assert_eq 2, assert_error(ModbusError) { client.read_fifo_queue(8) }.exception_code
+      assert_eq [2_u16], client.diagnose(13).or_panic
+    end
+  end
+
+  test "tells devices apart over #{framing}" do
+    with_device(framing) do |client, bus|
+      [1, 17, 247].each { |unit| bus.add(unit, 10).holding_registers[0] = unit.to_u16 }
+      [17, 1, 247, 17].each { |unit| assert_eq [unit.to_u16], client.read_holding_registers(0, 1, unit: unit).or_panic }
+      client.write_register(1, 5_u16, unit: 17).or_panic
+      assert_eq [0_u16, 5_u16, 0_u16], [1, 17, 247].map { |unit| bus.devices[unit].holding_registers[1] }
+      error = assert_error(ModbusError) { client.read_holding_registers(0, 1, unit: 2) }
+      assert_eq (framing == Framing::Tcp ? ErrorKind::Device : ErrorKind::Timeout), error.kind
+      assert_eq [1_u16], client.read_holding_registers(0, 1).or_panic
+      assert_eq ErrorKind::InvalidRequest, assert_error(ModbusError) { client.read_coils(0, 1, unit: 256) }.kind
+    end
+  end
+end
+
+[Framing::Rtu, Framing::Ascii].each do |framing|
+  test "broadcasts writes over #{framing}, and only writes" do
+    with_device(framing) do |client, bus|
+      [1, 2].each { |unit| bus.add(unit, 10) }
+      client.write_register(3, 9_u16, unit: 0).or_panic
+      assert_eq [9_u16, 9_u16], [1, 2].map { |unit| bus.devices[unit].holding_registers[3] }
+      assert_eq [9_u16], client.read_holding_registers(3, 1, unit: 2).or_panic
+      assert_eq ErrorKind::InvalidRequest, assert_error(ModbusError) { client.read_coils(0, 1, unit: 0) }.kind
+      assert_eq ErrorKind::InvalidRequest, assert_error(ModbusError) { client.read_write_registers(0, 1, 0, [1_u16], unit: 0) }.kind
+    end
+  end
+
+  test "recovers from damage over #{framing}" do
+    with_device(framing) do |client, device|
+      [Fault::Garbage, Fault::Truncate, Fault::WrongUnit, Fault::Silent].each do |fault|
+        device.fault = fault
+        assert_error(ModbusError) { client.read_coils(0, 1) }
+        device.fault = Fault::None
+        client.read_coils(0, 1).or_panic
+      end
+      # A pause after each of some 400 bytes, and a millisecond's pause takes
+      # several on some systems.
+      device.fault = Fault::Fragment
+      patient = ModbusClient.new(TcpDialer.new("127.0.0.1", device.port), framing, timeout_ms: 20000)
+      assert_eq 100, patient.read_holding_registers(0, 100).or_panic.size
+      patient.close
+    end
+  end
+end
+
+test "asks no changes of a device without leave" do
+  device = ModbusSimulator.new
+  client = ModbusClient.new("127.0.0.1", device.port)
+  refused = [
+    client.mask_write_register(0, 0_u16, 0_u16), client.read_write_registers(0, 1, 0, [1_u16]), client.diagnose(1), client.diagnose(4),
+    client.diagnose(10), client.write_file_records([FileData.new(1, 0, [1_u16])]), client.request(Bytes.new(1, 100_u8)),
+  ]
+  refused.each { |result| assert_eq ErrorKind::WritesDisabled, result.as(ModbusError).kind }
+  assert_eq 0, device.requests
+  assert !client.connected?, "not even connected"
+  device.close
+end
+
+test "traces what goes over the wire" do
+  with_device(Framing::Tcp) do |client, device|
+    seen = [] of String
+    client.trace = ->(way : Direction, bytes : Bytes) { seen << "#{way} #{bytes.hexstring}"; nil }
+    device.holding_registers[0] = 42_u16
+    client.read_holding_registers(0, 1).or_panic
+    assert_eq ["Sent 000100000006010300000001", "Received 000100000005010302002a"], seen
+    seen.clear
+    device.fault = Fault::Truncate
+    assert_error(ModbusError) { client.read_holding_registers(0, 1) }
+    assert_eq ["Sent 000200000006010300000001", "Received 0002000000"], seen
+  end
+end
+
+test "shows the simulator's side too" do
+  with_device(Framing::Tcp) do |client, device|
+    seen = [] of String
+    device.watch = ->(exchange : Exchange) { seen << "#{exchange.unit} #{exchange.request.hexstring}"; nil }
+    client.read_coils(0, 1, unit: 9).or_panic
+    assert_eq ["9 0100000001"], seen
+  end
+end

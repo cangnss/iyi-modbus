@@ -3,6 +3,7 @@ module test/values_test
 import std/int
 import std/float
 import protocol::{ModbusError}
+import values::{from_bits, to_bits}
 import values::{WordOrder, from_float32, from_float64, from_int16, from_int32, from_int64, from_text, from_uint32, from_uint64}
 import values::{to_float32, to_float64, to_int16, to_int32, to_int64, to_text, to_uint32, to_uint64}
 
@@ -121,4 +122,12 @@ test "makes the registers of text" do
   assert_error(ModbusError) { from_text("çay", 4) }
   assert_error(ModbusError) { from_text("a\n", 4) }
   assert_error(ModbusError) { from_text("", 0) }
+end
+
+test "takes registers apart into bits and back" do
+  bits = to_bits([0x8001_u16, 2_u16])
+  assert_eq [0, 15, 17], (0..31).to_a.select { |i| bits[i] }
+  assert_eq [0x8001_u16, 2_u16], from_bits(bits)
+  assert_eq [5_u16], from_bits([true, false, true])
+  assert_eq 0, to_bits([] of UInt16).size
 end

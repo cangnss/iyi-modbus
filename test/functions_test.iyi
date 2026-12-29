@@ -1,0 +1,165 @@
+# The less common functions. The bytes are the examples of the MODBUS
+# Application Protocol Specification V1.1b3, chapter 6, asked of the device
+# and read by the parsers.
+module test/functions_test
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/text
+import device::{ModbusDevice}
+import protocol::{ErrorKind, FileData, FileRange, ModbusError, bare_request, diagnostic_request, fifo_request, mask_write_request}
+import protocol::{parse_diagnostic, parse_event_counter, parse_event_log, parse_exception_status, parse_fifo, parse_file_records}
+import protocol::{parse_registers, parse_server_id, read_file_request, read_write_request, write_file_request}
+
+def bytes(text : String) : Bytes
+  parts = text.split(" ")
+  Bytes.new(parts.size) { |i| parts[i].to_i(16).to_u8 }
+end
+
+test "7: exception status" do
+  device = ModbusDevice.new
+  device.exception_status = 0x6D_u8
+  assert_eq "076d", device.respond(bare_request(7)).hexstring
+  assert_eq 0x6D_u8, parse_exception_status(bytes("07 6D")).or_panic
+  assert_error(ModbusError) { parse_exception_status(bytes("07")) }
+end
+
+test "8: diagnostics" do
+  request = diagnostic_request(0, [0xA537_u16]).or_panic
+  assert_eq "080000a537", request.hexstring
+  device = ModbusDevice.new
+  assert_eq "080000a537", device.respond(request).hexstring
+  assert_eq [0xA537_u16], parse_diagnostic(bytes("08 00 00 A5 37"), request).or_panic
+  long = diagnostic_request(0, [1_u16, 2_u16, 3_u16]).or_panic
+  assert_eq long.hexstring, device.respond(long).hexstring
+  assert_error(ModbusError) { parse_diagnostic(bytes("08 00 01 A5 37"), request) }
+  assert_error(ModbusError) { diagnostic_request(0, [] of UInt16) }
+  assert_eq "8803", device.respond(bytes("08 00 02 00 01")).hexstring
+  assert_eq "8801", device.respond(bytes("08 00 15 00 00")).hexstring
+  assert_eq "8803", device.respond(bytes("08 00")).hexstring
+end
+
+test "8: counts what a device counts" do
+  device = ModbusDevice.new
+  counter = ->(sub : Int32) do
+    request = diagnostic_request(sub, [0_u16]).or_panic
+    parse_diagnostic(device.respond(request), request).or_panic[0].to_i32
+  end
+  device.answer(bytes("03 00 00 00 01"))
+  device.answer(bytes("03 FF FF 00 01"))
+  device.answer(bytes("06 00 00 00 01"), broadcast: true)
+  device.bus_error
+  device.overheard
+  assert_eq [4, 1, 1, 3, 1, 0, 0, 0], [11, 12, 13, 14, 15, 16, 17, 18].map { |sub| counter.call(sub) }
+  device.respond(bytes("08 00 0A 00 00"))
+  assert_eq [0, 0, 0, 0, 0], [11, 12, 13, 14, 15].map { |sub| counter.call(sub) }
+end
+
+test "8: only listens until it is restarted" do
+  device = ModbusDevice.new
+  read = bytes("03 00 00 00 01")
+  assert_nil device.answer(bytes("08 00 04 00 00"))
+  assert_nil device.answer(read)
+  assert_nil device.answer(bytes("06 00 00 00 07"))
+  assert_eq 0_u16, device.holding_registers[0]
+  assert_nil device.answer(bytes("08 00 01 00 00"))
+  assert !device.answer(read).nil?, "answers again"
+end
+
+test "11 and 12: event counter and log" do
+  log = parse_event_counter(bytes("0B FF FF 01 08")).or_panic
+  assert_eq true, log.busy
+  assert_eq 264, log.events
+  log = parse_event_log(bytes("0C 08 00 00 01 08 01 21 20 00")).or_panic
+  assert_eq [false, 264, 289, "2000"], [log.busy, log.events, log.messages, log.log.hexstring]
+  assert_error(ModbusError) { parse_event_log(bytes("0C 09 00 00 01 08 01 21 20 00")) }
+  device = ModbusDevice.new
+  3.times { device.answer(bytes("03 00 00 00 01")) }
+  device.answer(bytes("03 FF FF 00 01"))
+  2.times { assert_eq "0b00000003", (device.answer(bytes("0B")) || Bytes.new(0)).hexstring }
+  log = parse_event_log(device.respond(bytes("0C"))).or_panic
+  assert_eq 3, log.events
+  assert_eq 6, log.messages
+  100.times { device.answer(bytes("03 00 00 00 01")) }
+  assert_eq 64, parse_event_log(device.respond(bytes("0C"))).or_panic.log.size
+end
+
+test "17: server id" do
+  device = ModbusDevice.new
+  device.identity = ["ACME", "PLC", "1"]
+  id = parse_server_id(device.respond(bare_request(17))).or_panic
+  assert_eq "ACME-PLC-1", id.text
+  assert_eq true, id.running
+  assert_eq false, parse_server_id(bytes("11 02 41 00")).or_panic.running
+  assert_nil parse_server_id(bytes("11 02 41 42")).or_panic.running
+  assert_error(ModbusError) { parse_server_id(bytes("11 00")) }
+end
+
+test "20: reads file records" do
+  ranges = [FileRange.new(4, 1, 2), FileRange.new(3, 9, 2)]
+  request = read_file_request(ranges).or_panic
+  assert_eq "140e0600040001000206000300090002", request.hexstring
+  device = ModbusDevice.new
+  device.files[4] = [0_u16, 0x0DFE_u16, 0x0020_u16]
+  device.files[3] = Array(UInt16).new(11) { |i| i == 9 ? 0x33CD_u16 : i == 10 ? 0x0040_u16 : 0_u16 }
+  answer = device.respond(request)
+  assert_eq "140c05060dfe0020050633cd0040", answer.hexstring
+  assert_eq [[0x0DFE_u16, 0x20_u16], [0x33CD_u16, 0x40_u16]], parse_file_records(answer, ranges).or_panic
+  assert_eq "9402", device.respond(read_file_request([FileRange.new(4, 2, 2)]).or_panic).hexstring
+  assert_eq "9402", device.respond(read_file_request([FileRange.new(9, 0, 1)]).or_panic).hexstring
+  assert_eq "9403", device.respond(bytes("14 06 06 00 04 00 01 00")).hexstring
+  assert_error(ModbusError) { parse_file_records(answer, [ranges[0]]) }
+  assert_error(ModbusError) { read_file_request([FileRange.new(1, 0, 125)]) }
+  assert_error(ModbusError) { read_file_request([FileRange.new(1, 9999, 2)]) }
+  assert_error(ModbusError) { read_file_request([] of FileRange) }
+end
+
+test "21: writes file records, all or none" do
+  request = write_file_request([FileData.new(4, 7, [0x06AF_u16, 0x04BE_u16, 0x100D_u16])]).or_panic
+  assert_eq "150d0600040007000306af04be100d", request.hexstring
+  device = ModbusDevice.new
+  device.files[4] = Array(UInt16).new(10) { |_| 0_u16 }
+  assert_eq request.hexstring, device.respond(request).hexstring
+  assert_eq [0x06AF_u16, 0x04BE_u16, 0x100D_u16], device.files[4][7, 3]
+  half = write_file_request([FileData.new(4, 0, [9_u16]), FileData.new(5, 0, [9_u16])]).or_panic
+  assert_eq "9502", device.respond(half).hexstring
+  assert_eq 0_u16, device.files[4][0]
+end
+
+test "22: changes some bits of a register" do
+  request = mask_write_request(4, 0x00F2_u16, 0x0025_u16).or_panic
+  assert_eq "16000400f20025", request.hexstring
+  device = ModbusDevice.new
+  device.holding_registers[4] = 0x12_u16
+  assert_eq request.hexstring, device.respond(request).hexstring
+  assert_eq 0x17_u16, device.holding_registers[4]
+end
+
+test "23: writes, then reads" do
+  request = read_write_request(3, 6, 14, [255_u16, 255_u16, 255_u16]).or_panic
+  assert_eq "1700030006000e00030600ff00ff00ff", request.hexstring
+  assert_eq [0xFE_u16, 0x0ACD_u16, 1_u16, 3_u16, 13_u16, 255_u16], parse_registers(bytes("17 0C 00 FE 0A CD 00 01 00 03 00 0D 00 FF"), 23, 6).or_panic
+  device = ModbusDevice.new
+  assert_eq "1704000100ff", device.respond(read_write_request(5, 2, 5, [1_u16, 255_u16]).or_panic).hexstring
+  assert_eq "9702", device.respond(read_write_request(0, 1, 999, [1_u16, 2_u16]).or_panic).hexstring
+  assert_error(ModbusError) { read_write_request(0, 1, 0, Array(UInt16).new(122) { |_| 0_u16 }) }
+end
+
+test "24: reads a queue and leaves it" do
+  assert_eq "1804de", fifo_request(1246).or_panic.hexstring
+  device = ModbusDevice.new
+  device.queues[1246] = [440_u16, 4740_u16]
+  2.times { assert_eq "180006000201b81284", device.respond(bytes("18 04 DE")).hexstring }
+  assert_eq [440_u16, 4740_u16], parse_fifo(bytes("18 00 06 00 02 01 B8 12 84")).or_panic
+  device.queues[7] = Array(UInt16).new(32) { |_| 0_u16 }
+  assert_eq "9803", device.respond(bytes("18 00 07")).hexstring
+  assert_eq "9802", device.respond(bytes("18 00 08")).hexstring
+  assert_error(ModbusError) { parse_fifo(bytes("18 00 06 00 03 01 B8 12 84")) }
+end
+
+test "answers functions of the maker's own" do
+  device = ModbusDevice.new
+  device.functions[100] = ->(request : Bytes) { Bytes.new(request.size) { |i| i == 0 ? request[0] : request[request.size - i] } }
+  assert_eq "64030201", device.respond(bytes("64 01 02 03")).hexstring
+  assert_eq "e501", device.respond(bytes("65 01")).hexstring
+end

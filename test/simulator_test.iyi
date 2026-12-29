@@ -54,7 +54,7 @@ test "answers the specification's writes and keeps what they wrote" do
 end
 
 test "refuses functions it does not have" do
-  ["00", "07", "08 00 00", "11", "16 00", "17", "2B", "2B 0D 01 00", "7F", "80", "FF"].each do |request|
+  ["00", "09", "0A 00 00", "0D", "0E 00", "13", "19", "64", "2B", "2B 0D 01 00", "7F", "80", "FF"].each do |request|
     answer = ask(request)
     assert_eq "01", answer[2, 2], request
     assert_eq 4, answer.size, request

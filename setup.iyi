@@ -1,0 +1,204 @@
+# Describes simulated devices in a JSON file:
+#
+#     {
+#       "devices": [
+#         {
+#           "unit": 1,
+#           "size": 1000,
+#           "identity": ["ACME", "PLC-1", "v3"],
+#           "coils": [{"address": 3, "value": true}],
+#           "discrete": [{"address": 0, "value": true}],
+#           "input": [{"address": 1, "value": 235}],
+#           "holding": [
+#             {"address": 0, "type": "float32", "order": "CDAB", "value": 25.5},
+#             {"address": 10, "type": "text", "registers": 8, "value": "SN-42"}
+#           ],
+#           "files": {"4": [1, 2, 3]},
+#           "queues": {"1246": [440, 4740]}
+#         }
+#       ]
+#     }
+#
+# Everything but `unit` may be left out. A register's type is one of `uint16`
+# (unless told otherwise), `int16`, `uint32`, `int32`, `uint64`, `int64`,
+# `float32`, `float64` and `text`. A word this does not know is an error, so
+# that a misspelt one is not passed over.
+module setup
+
+import std/float
+import std/int
+import std/json::{Any, JSON}
+import std/text
+import device::{ModbusDevice}
+import protocol::{ModbusError}
+import simulator::{ModbusSimulator}
+import values::{WordOrder, from_float32, from_float64, from_int16, from_int32, from_int64, from_text, from_uint32, from_uint64}
+
+pub struct SetupError
+  getter reason : String
+
+  def initialize(@reason : String)
+  end
+end
+
+impl Error for SetupError
+  def message : String
+    "setup: #{reason}"
+  end
+end
+
+# Adds the devices the JSON *text* describes to *simulator*.
+pub def set_up(simulator : ModbusSimulator, text : String) : Nil | SetupError
+  document = JSON.parse?(text)
+  return wrong("this is not JSON") if document.nil?
+  root = object(document, "the file", ["devices"])!
+  listed = root["devices"]?
+  devices = listed.nil? ? nil : listed.as_a?
+  return wrong("\"devices\" is not a list") if devices.nil?
+  return wrong("there are no devices") if devices.empty?
+  devices.each_with_index { |entry, i| add(simulator, entry, "device #{i + 1}")! }
+  nil
+end
+
+private def wrong(reason : String) : SetupError
+  SetupError.new(reason)
+end
+
+private def object(value : Any, where : String, keys : Array(String)) : Hash(String, Any) | SetupError
+  found = value.as_h?
+  return wrong("#{where} is not an object") if found.nil?
+  found.each do |key, _|
+    return wrong("#{where} has \"#{key}\", which is none of #{keys.join(", ")}") unless keys.includes?(key)
+  end
+  found
+end
+
+private def whole(value : Any?, where : String, least : Int32, most : Int32) : Int32 | SetupError
+  number = value.nil? ? nil : value.as_i64?
+  return wrong("#{where} is not a whole number from #{least} to #{most}") if number.nil? || number < least || number > most
+  number.to_i32
+end
+
+private def add(simulator : ModbusSimulator, entry : Any, where : String) : Nil | SetupError
+  fields = object(entry, where, ["unit", "size", "identity", "coils", "discrete", "input", "holding", "files", "queues"])!
+  unit = whole(fields["unit"]?, "#{where}: \"unit\"", 1, 255)!
+  return wrong("#{where}: unit #{unit} is there twice") if simulator.devices.has_key?(unit)
+  size = fields.has_key?("size") ? whole(fields["size"]?, "#{where}: \"size\"", 1, 65536)! : 1000
+  device = simulator.add(unit, size)
+  if (identity = fields["identity"]?)
+    texts = [] of String
+    list(identity, "#{where}: \"identity\"")!.each do |item|
+      text = item.as_s?
+      return wrong("#{where}: \"identity\" is not a list of texts") if text.nil?
+      texts << text
+    end
+    return wrong("#{where}: \"identity\" needs a vendor, a product code and a revision") if texts.size < 3 || texts.size > 7
+    device.identity = texts
+  end
+  bits(device.coils, fields["coils"]?, "#{where}: \"coils\"")!
+  bits(device.discrete_inputs, fields["discrete"]?, "#{where}: \"discrete\"")!
+  registers(device.input_registers, fields["input"]?, "#{where}: \"input\"")!
+  registers(device.holding_registers, fields["holding"]?, "#{where}: \"holding\"")!
+  words(device.files, fields["files"]?, "#{where}: \"files\"", 1, 10000)!
+  words(device.queues, fields["queues"]?, "#{where}: \"queues\"", 0, 31)!
+  nil
+end
+
+private def list(value : Any?, where : String) : Array(Any) | SetupError
+  return [] of Any if value.nil?
+  found = value.as_a?
+  found.nil? ? wrong("#{where} is not a list") : found
+end
+
+private def bits(table : Array(Bool), value : Any?, where : String) : Nil | SetupError
+  list(value, where)!.each do |item|
+    fields = object(item, where, ["address", "value"])!
+    address = whole(fields["address"]?, "#{where}: \"address\"", 0, table.size - 1)!
+    given = fields["value"]?
+    on = given.nil? ? nil : given.as_bool?
+    return wrong("#{where} #{address}: \"value\" is not true or false") if on.nil?
+    table[address] = on
+  end
+  nil
+end
+
+private def registers(table : Array(UInt16), value : Any?, where : String) : Nil | SetupError
+  list(value, where)!.each do |item|
+    fields = object(item, where, ["address", "type", "order", "registers", "value"])!
+    address = whole(fields["address"]?, "#{where}: \"address\"", 0, table.size - 1)!
+    made = encoded(fields, "#{where} #{address}")!
+    return wrong("#{where} #{address}: runs past the last register, #{table.size - 1}") if address + made.size > table.size
+    made.each_with_index { |register, i| table[address + i] = register }
+  end
+  nil
+end
+
+private def encoded(fields : Hash(String, Any), where : String) : Array(UInt16) | SetupError
+  type = "uint16"
+  if (named = fields["type"]?)
+    type = named.as_s? || ""
+  end
+  order = WordOrder::ABCD
+  if (named = fields["order"]?)
+    order = case named.as_s?
+            when "ABCD" then WordOrder::ABCD
+            when "CDAB" then WordOrder::CDAB
+            when "BADC" then WordOrder::BADC
+            when "DCBA" then WordOrder::DCBA
+            else             return wrong("#{where}: \"order\" is not ABCD, CDAB, BADC or DCBA")
+            end
+  end
+  value = fields["value"]?
+  return wrong("#{where}: there is no \"value\"") if value.nil?
+  if type == "text"
+    text = value.as_s?
+    return wrong("#{where}: \"value\" is not text") if text.nil?
+    count = fields.has_key?("registers") ? whole(fields["registers"]?, "#{where}: \"registers\"", 1, 125)! : (text.bytesize + 1) // 2
+    made = from_text(text, count < 1 ? 1 : count, swapped: order == WordOrder::BADC)
+    return made.is_a?(ModbusError) ? wrong("#{where}: #{made.reason}") : made
+  end
+  return wrong("#{where}: \"registers\" is for text") if fields.has_key?("registers")
+  if type == "float32" || type == "float64"
+    integer = value.as_i64?
+    number = integer.nil? ? value.as_f? : integer.to_f64
+    return wrong("#{where}: \"value\" is not a number") if number.nil?
+    return from_float64(number, order) if type == "float64"
+    single = number.to_f32
+    return wrong("#{where}: #{number} does not fit in a float32") if single.to_f64.abs > 3.4028234663852886e38
+    return from_float32(single, order)
+  end
+  least, most = case type
+                when "uint16" then {0_i64, 65535_i64}
+                when "int16"  then {-32768_i64, 32767_i64}
+                when "uint32" then {0_i64, 4294967295_i64}
+                when "int32"  then {-2147483648_i64, 2147483647_i64}
+                when "uint64" then {0_i64, 9223372036854775807_i64}
+                when "int64"  then {-9223372036854775807_i64 - 1_i64, 9223372036854775807_i64}
+                else               return wrong("#{where}: \"type\" is not one there is")
+                end
+  number = value.as_i64?
+  return wrong("#{where}: \"value\" is not a whole number that fits in #{type}") if number.nil? || number < least || number > most
+  case type
+  when "uint16" then [number.to_u16]
+  when "int16"  then from_int16(number.to_i16)
+  when "uint32" then from_uint32(number.to_u32, order)
+  when "int32"  then from_int32(number.to_i32, order)
+  when "uint64" then from_uint64(number.to_u64, order)
+  else               from_int64(number, order)
+  end
+end
+
+private def words(table : Hash(Int32, Array(UInt16)), value : Any?, where : String, least : Int32, most : Int32) : Nil | SetupError
+  return nil if value.nil?
+  entries = value.as_h?
+  return wrong("#{where} is not an object") if entries.nil?
+  entries.each do |key, items|
+    number = key.to_i?
+    return wrong("#{where}: \"#{key}\" is not a number from #{least} to 65535") if number.nil? || number < least || number > 65535
+    made = [] of UInt16
+    list(items, "#{where} #{key}")!.each { |item| made << whole(item, "#{where} #{key}", 0, 65535)!.to_u16 }
+    return wrong("#{where} #{key} has more than #{most}") if made.size > most
+    table[number] = made
+  end
+  nil
+end

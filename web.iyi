@@ -1,0 +1,262 @@
+# A page to watch and change a simulator from a browser.
+#
+#     device = ModbusSimulator.new("127.0.0.1", 5020)
+#     group do |g|
+#       g.spawn(unit: :same) { device.serve; 0 }
+#       serve_web(device, IyiSocket.listen("127.0.0.1", 8080))
+#       0
+#     end
+#
+# Whoever can open the page can change the simulator, so listen on 127.0.0.1.
+# Requests that name another host, or come from another site's page, are
+# refused: a page elsewhere cannot reach in through the browser.
+module web
+
+import std/http::{Request, Response, Server}
+import std/int
+import std/json::{Any, JSON}
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket}
+import std/text
+import device::{ModbusDevice}
+import simulator::{Exchange, Fault, ModbusSimulator}
+
+# How many exchanges the page shows, and how many places of a table.
+SHOWN  = 50
+WINDOW = 50
+
+pub def serve_web(simulator : ModbusSimulator, listener : IyiSocket) : Nil
+  site = Site.new(simulator, listener.local_port)
+  Server.serve(listener, workers: 1, max_body: 4096, max_connections: 32) { |request| site.answer(request) }
+end
+
+class Site
+  @simulator : ModbusSimulator
+  @port : Int32
+  @log : Array(Exchange)
+
+  def initialize(@simulator : ModbusSimulator, @port : Int32)
+    @log = [] of Exchange
+    log = @log
+    before = @simulator.watch
+    @simulator.watch = ->(exchange : Exchange) do
+      before.call(exchange) if before
+      log.unshift(exchange)
+      log.pop if log.size > SHOWN
+      nil
+    end
+  end
+
+  def answer(request : Request) : Response
+    return plain(403, "wrong host") unless ours?(request.header("host") || "")
+    case {request.method, request.path}
+    when {"GET", "/"}
+      Response.new(200, PAGE, {"Content-Type" => "text/html; charset=utf-8", "Content-Security-Policy" => "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"})
+    when {"GET", "/state"}
+      state(request)
+    when {"POST", "/set"}
+      origin = request.header("origin")
+      return plain(403, "wrong origin") if origin && origin != "http://#{request.header("host")}"
+      # A form of another site cannot send this type without asking first.
+      return plain(415, "send application/json") unless request.header("content-type") == "application/json"
+      change(request.body)
+    else
+      plain(404, "not found")
+    end
+  end
+
+  private def ours?(host : String) : Bool
+    ["127.0.0.1:#{@port}", "localhost:#{@port}", "[::1]:#{@port}"].includes?(host)
+  end
+
+  private def plain(status : Int32, text : String) : Response
+    Response.new(status, text + "\n", {"Content-Type" => "text/plain; charset=utf-8"})
+  end
+
+  private def device(unit : Int32) : ModbusDevice?
+    @simulator.devices.empty? ? @simulator.device : @simulator.devices[unit]?
+  end
+
+  private def state(request : Request) : Response
+    query = request.form
+    unit = (query["unit"]? || "0").to_i? || 0
+    from = (query["from"]? || "0").to_i? || 0
+    table = query["table"]? || "holding"
+    units = @simulator.devices.keys.sorted
+    unit = units[0] if !units.empty? && !units.includes?(unit)
+    found = device(unit)
+    return plain(404, "no such device") if found.nil?
+    values = [] of Int32
+    size = 0
+    case table
+    when "coils", "discrete"
+      bits = table == "coils" ? found.coils : found.discrete_inputs
+      size = bits.size
+      from = 0 if from < 0 || from >= size
+      WINDOW.times { |i| values << (bits[from + i] ? 1 : 0) if from + i < size }
+    when "holding", "input"
+      registers = table == "holding" ? found.holding_registers : found.input_registers
+      size = registers.size
+      from = 0 if from < 0 || from >= size
+      WINDOW.times { |i| values << registers[from + i].to_i32 if from + i < size }
+    else
+      return plain(400, "no such table")
+    end
+    log = @log.map do |exchange|
+      answer = exchange.answer
+      {"unit" => exchange.unit.to_s, "request" => exchange.request.hexstring, "answer" => answer.nil? ? "" : answer.hexstring}
+    end
+    text = JSON.to_json({
+      "units" => units, "unit" => unit, "identity" => found.identity.join(" "), "table" => table, "from" => from, "size" => size,
+      "values" => values, "clients" => @simulator.clients, "requests" => @simulator.requests, "fault" => @simulator.fault.to_s,
+      "faults" => Fault.names, "delay" => @simulator.delay_ms, "log" => log,
+    })
+    Response.new(200, text, {"Content-Type" => "application/json", "Cache-Control" => "no-store"})
+  end
+
+  # One of `{"fault": NAME}`, `{"delay": MS}` and
+  # `{"unit": ID, "table": NAME, "address": N, "value": N}`.
+  private def change(body : String) : Response
+    document = JSON.parse?(body)
+    fields = document.nil? ? nil : document.as_h?
+    return plain(400, "not a JSON object") if fields.nil?
+    if (name = fields["fault"]?)
+      fault = Fault.parse?(name.as_s? || "")
+      return plain(400, "no such fault") if fault.nil?
+      @simulator.fault = fault
+      return plain(200, "done")
+    end
+    if (delay = fields["delay"]?)
+      ms = delay.as_i64?
+      return plain(400, "a delay is 0 to 60000 ms") if ms.nil? || ms < 0 || ms > 60000
+      @simulator.delay_ms = ms.to_i32
+      return plain(200, "done")
+    end
+    unit = whole(fields["unit"]?, 255)
+    address = whole(fields["address"]?, 65535)
+    value = whole(fields["value"]?, 65535)
+    return plain(400, "a register is a whole number from 0 to 65535, a coil 0 or 1") if unit.nil? || address.nil? || value.nil?
+    found = device(unit)
+    return plain(404, "no such device") if found.nil?
+    named = fields["table"]?
+    table = named.nil? ? nil : named.as_s?
+    case table
+    when "coils", "discrete"
+      bits = table == "coils" ? found.coils : found.discrete_inputs
+      return plain(400, "no such address, or not 0 or 1") if address >= bits.size || value > 1
+      bits[address] = value == 1
+    when "holding", "input"
+      registers = table == "holding" ? found.holding_registers : found.input_registers
+      return plain(400, "no such address") if address >= registers.size
+      registers[address] = value.to_u16
+    else
+      return plain(400, "no such table")
+    end
+    plain(200, "done")
+  end
+
+  private def whole(value : Any?, most : Int32) : Int32?
+    number = value.nil? ? nil : value.as_i64?
+    number.nil? || number < 0 || number > most ? nil : number.to_i32
+  end
+end
+
+PAGE = <<-HTML
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Modbus simulator</title>
+<style>
+:root { color-scheme: light dark; --line: #8884; --soft: #8881; }
+body { font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 1100px; padding: 1.5rem; }
+h1 { font-size: 1.3rem; margin: 0; }
+h2 { font-size: 1rem; margin: 2rem 0 .5rem; }
+.bar { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; align-items: end; margin: 1rem 0; }
+label { display: grid; gap: .2rem; font-size: .8rem; }
+select, input, button { font: inherit; padding: .3rem .5rem; }
+#places { display: grid; grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: .4rem; }
+#places label { display: flex; align-items: center; gap: .4rem; border: 1px solid var(--line); border-radius: 6px; padding: .2rem .5rem; font-variant-numeric: tabular-nums; }
+#places span { min-width: 2.6rem; opacity: .7; }
+#places input { width: 100%; min-width: 0; border: 0; background: none; text-align: right; }
+#places .on { background: var(--soft); font-weight: 600; }
+table { border-collapse: collapse; width: 100%; font: 13px/1.5 ui-monospace, monospace; }
+th, td { text-align: left; padding: .25rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+#note { min-height: 1.5em; }
+</style>
+<h1>Modbus simulator</h1>
+<div id="facts" role="status"></div>
+<div class="bar">
+  <label id="pick">Device <select id="unit"></select></label>
+  <label>Table <select id="table">
+    <option value="holding">Holding registers<option value="input">Input registers<option value="coils">Coils<option value="discrete">Discrete inputs
+  </select></label>
+  <label>From address <input id="from" type="number" min="0" max="65535" value="0"></label>
+  <label>Fault <select id="fault"></select></label>
+  <label>Delay, ms <input id="delay" type="number" min="0" max="60000"></label>
+</div>
+<div id="places"></div>
+<div id="note" role="alert"></div>
+<h2>Latest requests</h2>
+<table><thead><tr><th>Unit<th>Request<th>Answer</thead><tbody id="log"></tbody></table>
+<script>
+const at = id => document.getElementById(id);
+let shape = "", unit = 0;
+const busy = node => document.activeElement === node;
+async function send(change) {
+  const got = await fetch("/set", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(change)});
+  at("note").textContent = got.ok ? "" : "Not changed: " + await got.text();
+  show();
+}
+function options(node, names, chosen) {
+  if (busy(node)) return;
+  if (node.options.length !== names.length) node.replaceChildren(...names.map(name => new Option(name, name)));
+  node.value = chosen;
+}
+function place(address, bit) {
+  const label = document.createElement("label"), name = document.createElement("span"), input = document.createElement("input");
+  name.textContent = address;
+  input.type = "number"; input.min = 0; input.max = bit ? 1 : 65535;
+  input.onchange = () => send({unit, table: at("table").value, address, value: Number(input.value)});
+  label.append(name, input);
+  return label;
+}
+async function show() {
+  try {
+    const got = await fetch("/state?" + new URLSearchParams({unit: at("unit").value || 0, table: at("table").value, from: at("from").value || 0}));
+    if (!got.ok) throw new Error(await got.text());
+    const now = await got.json(), bit = now.table === "coils" || now.table === "discrete";
+    unit = now.unit;
+    at("pick").hidden = now.units.length === 0;
+    options(at("unit"), now.units.map(String), String(now.unit));
+    options(at("fault"), now.faults, now.fault);
+    if (!busy(at("delay"))) at("delay").value = now.delay;
+    at("facts").textContent = `${now.identity} · ${now.clients} connected · ${now.requests} requests · ${now.size} places`;
+    const next = [now.unit, now.table, now.from, now.values.length].join();
+    if (shape !== next) {
+      shape = next;
+      at("places").replaceChildren(...now.values.map((_, i) => place(now.from + i, bit)));
+    }
+    now.values.forEach((value, i) => {
+      const label = at("places").children[i], input = label.lastChild;
+      if (!busy(input)) input.value = value;
+      label.classList.toggle("on", value !== 0);
+    });
+    at("log").replaceChildren(...now.log.map(entry => {
+      const row = document.createElement("tr");
+      for (const text of [entry.unit, entry.request, entry.answer || "none"]) row.insertCell().textContent = text;
+      return row;
+    }));
+    if (at("note").dataset.lost) { at("note").textContent = ""; delete at("note").dataset.lost; }
+  } catch (error) {
+    at("note").textContent = "The simulator does not answer.";
+    at("note").dataset.lost = 1;
+  }
+}
+at("fault").onchange = () => { const fault = at("fault").value; at("fault").blur(); send({fault}); };
+at("delay").onchange = () => send({delay: Number(at("delay").value)});
+for (const id of ["unit", "table", "from"]) at(id).onchange = () => { at(id).blur(); show(); };
+show();
+setInterval(show, 1000);
+</script>
+HTML

@@ -1,0 +1,82 @@
+module test/web_test
+
+import std/http::{HTTP, Response}
+import std/int
+import std/json::{JSON}
+import std/socket::{IyiSocket}
+import std/text
+import client::{ModbusClient}
+import simulator::{Fault, ModbusSimulator}
+import web::{serve_web}
+
+JSON_TYPE = {"Content-Type" => "application/json"}
+
+def with_page(&block : String, ModbusSimulator -> _) : Nil
+  device = ModbusSimulator.new
+  page = IyiSocket.listen("127.0.0.1", 0)
+  group do |g|
+    g.spawn(unit: :same) do
+      device.serve
+      0
+    end
+    g.spawn(unit: :same) do
+      serve_web(device, page)
+      0
+    end
+    block.call("http://127.0.0.1:#{page.local_port}", device)
+    device.close
+    page.close
+    g.cancel_children
+    0
+  end
+end
+
+test "shows the page and the state" do
+  with_page do |url, device|
+    front = HTTP.get(url + "/").or_panic
+    assert_eq 200, front.status
+    assert_includes front.body, "Modbus simulator"
+    device.holding_registers[7] = 42_u16
+    client = ModbusClient.new("127.0.0.1", device.port)
+    client.read_holding_registers(7, 1).or_panic
+    client.close
+    state = JSON.parse(HTTP.get(url + "/state?table=holding&from=5").or_panic.body)
+    assert_eq 42, state["values"][2].as_i
+    assert_eq 1, state["requests"].as_i
+    assert_eq "0300070001", state["log"][0]["request"].as_s
+    assert_eq "0302002a", state["log"][0]["answer"].as_s
+    assert_eq 400, HTTP.get(url + "/state?table=nothing").or_panic.status
+  end
+end
+
+test "changes values, faults and delays" do
+  with_page do |url, device|
+    ask = ->(body : String) { HTTP.post(url + "/set", body, JSON_TYPE).or_panic.status }
+    assert_eq 200, ask.call(%({"unit": 0, "table": "input", "address": 3, "value": 65535}))
+    assert_eq 65535_u16, device.input_registers[3]
+    assert_eq 200, ask.call(%({"unit": 0, "table": "coils", "address": 3, "value": 1}))
+    assert_eq true, device.coils[3]
+    assert_eq 200, ask.call(%({"fault": "Silent"}))
+    assert_eq Fault::Silent, device.fault
+    assert_eq 200, ask.call(%({"delay": 20}))
+    assert_eq 20, device.delay_ms
+    [%({"unit": 0, "table": "input", "address": 1000, "value": 1}), %({"unit": 0, "table": "input", "address": 0, "value": 65536}),
+     %({"unit": 0, "table": "coils", "address": 0, "value": 2}), %({"fault": "Fire"}), %({"delay": -1}), "[]", "{"].each do |body|
+      assert_eq 400, ask.call(body), body
+    end
+  end
+end
+
+test "refuses other sites" do
+  with_page do |url, device|
+    body = %({"unit": 0, "table": "input", "address": 0, "value": 7})
+    assert_eq 415, HTTP.post(url + "/set", body, {"Content-Type" => "text/plain"}).or_panic.status
+    assert_eq 403, HTTP.post(url + "/set", body, {"Content-Type" => "application/json", "Origin" => "http://evil.example"}).or_panic.status
+    # What a name that was made to point here would send.
+    raw = IyiSocket.connect("127.0.0.1", url.split(":")[2].to_i).or_panic
+    raw.write("GET /state HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n").or_panic
+    assert_includes raw.read(4096).or_panic, "403"
+    raw.close
+    assert_eq 0_u16, device.input_registers[0]
+  end
+end

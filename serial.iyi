@@ -161,7 +161,7 @@ end
     # Windows cannot park a task on a serial line, only hold the thread, so
     # it is held 10 ms at a time and the other tasks run in between.
     def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
-      deadline = Time.monotonic.total_milliseconds + ms
+      deadline = Time.monotonic.total_milliseconds + (ms < 0 ? 250 : ms)
       while true
         left = (deadline - Time.monotonic.total_milliseconds).to_i32
         return ModbusError.new(ErrorKind::Timeout, "#{@path} is silent") if left < 1
@@ -215,7 +215,7 @@ end
     end
 
     def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
-      ready = wait_readable(@line.fd, ms)
+      ready = wait_readable(@line.fd, ms < 0 ? 250 : ms)
       return ready if ready.is_a?(Cancelled)
       return ModbusError.new(ErrorKind::Timeout, "#{@path} is silent") unless ready
       got = @line.read_bytes(1)
