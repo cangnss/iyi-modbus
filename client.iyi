@@ -48,6 +48,7 @@
 module client
 
 import std/int
+import std/random::{Random}
 import std/slice::{Bytes, Slice}
 import std/time::{Time}
 import protocol::{COMM_EVENT_COUNTER, COMM_EVENT_LOG, DeviceObject, ErrorKind, EventLog, FileData, FileRange}
@@ -122,7 +123,9 @@ pub class ModbusClient
     @inside = 0
     @queue = [] of Channel(Bool)
     @quiet_ms = FRESH_QUIET_MS
-    @transaction_id = 0
+    # Over UDP anybody can send in the device's name: at least the number is
+    # not to be known beforehand.
+    @transaction_id = @framing == Framing::Udp ? Random::Secure.rand(65536) : 0
   end
 
   # A client of the Modbus TCP device at *host*.

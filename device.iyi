@@ -53,7 +53,7 @@ pub class ModbusDevice
     @discrete_inputs = Array(Bool).new(size) { |_| false }
     @holding_registers = Array(UInt16).new(size) { |_| 0_u16 }
     @input_registers = Array(UInt16).new(size) { |_| 0_u16 }
-    @identity = ["iyi-modbus", "SIMULATOR", "0.4.1"]
+    @identity = ["iyi-modbus", "SIMULATOR", "0.4.2"]
     @exception_status = 0_u8
     @diagnostic_register = 0_u16
     @files = {} of Int32 => Array(UInt16)
@@ -95,7 +95,8 @@ pub class ModbusDevice
     note(0x80 | (broadcast ? 0x40 : 0))
     response = respond(pdu)
     function = pdu.size == 0 ? 0 : pdu[0].to_i32
-    refused = response[0].to_i32 != function
+    # A function above 127 is itself no request.
+    refused = response[0] >= 128_u8
     if refused
       @exceptions += 1
       note(0x41)

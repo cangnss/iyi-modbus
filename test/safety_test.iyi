@@ -1,0 +1,112 @@
+# What whoever can reach this program over the network could do to it.
+module test/safety_test
+
+import std/int
+import std/slice::{Bytes, Slice}
+import std/socket::{IyiSocket}
+import std/time::{Time}
+import std/udp::{UdpSocket}
+import client::{Direction, ModbusClient}
+import device::{ModbusDevice}
+import protocol::{ErrorKind, Framing, ModbusError}
+import simulator::{ModbusSimulator}
+import udp::{UdpDialer, serve_udp}
+
+ASK = [0, 1, 0, 0, 0, 6, 1, 3, 0, 0, 0, 1]
+
+def ms : Float64
+  Time.monotonic.total_milliseconds
+end
+
+# The longest that another task had to wait in 700 ms.
+def longest_wait : Float64
+  worst = 0.0
+  began = ms
+  before = began
+  while ms - began < 700
+    sleep(1)
+    worst = ms - before if ms - before > worst
+    before = ms
+  end
+  worst
+end
+
+test "a client that never stops asking leaves the others time" do
+  device = ModbusSimulator.new("127.0.0.1", 0)
+  group do |g|
+    g.spawn(unit: :same) { device.serve; 0 }
+    g.spawn(unit: :same) do
+      socket = IyiSocket.connect("127.0.0.1", device.port)
+      if socket.is_a?(IyiSocket)
+        # Half a million requests at once.
+        many = Bytes.new(12 * 5000) { |i| ASK[i % 12].to_u8 }
+        scrap = Bytes.new(65536)
+        g.spawn(unit: :same) do
+          while (got = socket.read(scrap)).is_a?(Int32) && got > 0
+          end
+          0
+        end
+        100.times { break unless socket.write(many).is_a?(Int32) }
+      end
+      0
+    end
+    worst = longest_wait
+    assert device.requests > 10000, "only #{device.requests} requests"
+    assert worst < 200, "another task waited #{worst.to_i32} ms"
+    device.close
+    g.cancel_children
+    0
+  end
+end
+
+test "datagrams of a stranger neither answer nor make the wait longer" do
+  quiet = UdpSocket.bind("127.0.0.1", 0)
+  client = ModbusClient.new(UdpDialer.new("127.0.0.1", quiet.local_port), Framing::Udp, timeout_ms: 200)
+  group do |g|
+    g.spawn(unit: :same) do
+      _, host, port = quiet.receive_from.or_panic
+      stranger = UdpSocket.bind("127.0.0.1", 0)
+      # What the device would say, from somebody else.
+      answer = Bytes.new(11) { |i| [0, 1, 0, 0, 0, 5, 1, 3, 2, 0, 9][i].to_u8 }
+      400.times do |i|
+        stranger.send_to(answer, host, port)
+        sleep(1) if i % 5 == 0
+      end
+      0
+    end
+    began = ms
+    error = assert_error(ModbusError) { client.read_holding_registers(0, 1) }
+    assert_eq ErrorKind::Timeout, error.kind
+    assert ms - began < 1000
+    client.close
+    g.cancel_children
+    0
+  end
+  quiet.close
+end
+
+test "the first number over UDP is not known beforehand" do
+  device = ModbusSimulator.new(nil)
+  socket = UdpSocket.bind("127.0.0.1", 0)
+  numbers = [] of Int32
+  group do |g|
+    g.spawn(unit: :same) { serve_udp(device, socket); 0 }
+    4.times do
+      client = ModbusClient.new(UdpDialer.new("127.0.0.1", socket.local_port), Framing::Udp)
+      client.trace = ->(way : Direction, bytes : Bytes) { numbers << bytes[0].to_i32 * 256 + bytes[1].to_i32 if way == Direction::Sent; nil }
+      client.read_holding_registers(0, 1).or_panic
+      client.close
+    end
+    device.close
+    0
+  end
+  assert numbers.uniq.size > 1, "always #{numbers[0]}"
+end
+
+test "a function above 127 is refused and counted as refused" do
+  device = ModbusDevice.new(10)
+  answer = device.answer(Bytes.new(1, 0x83_u8))
+  assert answer == Bytes.new(2) { |i| i == 0 ? 0x83_u8 : 1_u8 }
+  assert_eq 1, device.exceptions
+  assert_eq 0, device.events
+end

@@ -23,6 +23,7 @@ module simulator
 import std/int
 import std/slice::{Bytes, Slice}
 import std/socket::{IyiSocket, SocketError}
+import std/time::{Time}
 import device::{ModbusDevice}
 import protocol::{ErrorKind, Framing, HEADER_SIZE, MAX_PDU, ModbusError}
 import protocol::{ascii_frame, frame, parse_ascii, parse_header, parse_rtu, rtu_frame, rtu_request_size, write_u16}
@@ -271,7 +272,15 @@ pub class ModbusSimulator
   # Reads requests and answers them until the stream ends.
   private def converse(stream : ByteStream, framing : Framing, serial : Bool) : Cancelled?
     on_line = framing != Framing::Tcp
+    breathed = Time.monotonic.total_milliseconds
     until @closed
+      # A client that never stops asking would leave the others, and every
+      # other task, no time.
+      if Time.monotonic.total_milliseconds - breathed > 5.0
+        slept = sleep(1)
+        return slept if slept.is_a?(Cancelled)
+        breathed = Time.monotonic.total_milliseconds
+      end
       message = framing == Framing::Tcp ? next_tcp(stream) : framing == Framing::Rtu ? next_rtu(stream) : next_ascii(stream)
       return message if message.is_a?(Cancelled)
       return nil if message.nil?

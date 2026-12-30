@@ -67,7 +67,7 @@ test "asks again when an answer is lost, under a new number" do
   ids = with_server(3, 2, ->(n : Int32, answer : Bytes) { n < 2 ? [] of Bytes : [answer] }) do |client|
     assert_eq [5_u16], client.read_holding_registers(5, 1).or_panic
   end
-  assert_eq [1, 2, 3], ids
+  assert_eq [0, 1, 2], ids.map { |id| (id - ids[0]) & 0xFFFF }
 end
 
 test "does not send a write again when its answer is lost" do

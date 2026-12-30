@@ -72,17 +72,24 @@ class UdpStream < ByteStream
   # else are dropped, and do not make the wait longer.
   def read(buffer : Bytes, ms : Int32) : Int32 | ModbusError | Cancelled
     deadline = Time.monotonic.total_milliseconds + ms
+    dropped = 0
     while true
       got = @socket.receive_from?(buffer)
       unless got.nil?
         data, host, port = got
         # An empty one would look like a closed connection.
-        next if host != @host || port != @port || data.size == 0
-        return data.size
+        return data.size if host == @host && port == @port && data.size > 0
+        dropped += 1
       end
       left = (deadline - Time.monotonic.total_milliseconds).to_i32
       return ModbusError.new(ErrorKind::Timeout, "no datagram came") if left < 1
-      wait(left)!
+      if got.nil?
+        wait(left)!
+      elsif dropped % 64 == 0
+        # Whoever sends without end does not get the whole thread.
+        slept = sleep(1)
+        return slept if slept.is_a?(Cancelled)
+      end
     end
   end
 
@@ -121,7 +128,13 @@ end
 # is closed. An answer that cannot be sent is lost, as datagrams are.
 pub def serve_udp(device : ModbusSimulator, socket : UdpSocket) : Nil
   buffer = Bytes.new(HEADER_SIZE + MAX_PDU + 1)
+  breathed = Time.monotonic.total_milliseconds
   until device.closed?
+    # Requests without end would leave the other tasks no time.
+    if Time.monotonic.total_milliseconds - breathed > 5.0
+      break if sleep(1).is_a?(Cancelled)
+      breathed = Time.monotonic.total_milliseconds
+    end
     got = socket.receive_from?(buffer)
     if got.nil?
       {% if flag?(:win32) %}
